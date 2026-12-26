@@ -1,10 +1,11 @@
 """Runs the engine on a pretended laptop; nothing here touches the real one.
 python3 test_pilot.py [i/n]: a share of the tests, to run several at once."""
 
-import itertools, json, os, random, socket, sys, tempfile, threading, time
+import itertools, json, os, random, socket, subprocess, sys, tempfile, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sim import Fake, daily, desktop, fan, fp
+from sim import ROOT, Fake, daily, desktop, fan, fp
+import report
 
 real = print
 fp.print = lambda *a, **k: None
@@ -363,6 +364,99 @@ def records():
     return ok and size < 900_000
 
 
+def counting():
+    """every day is counted: how warm it was and how fast the fan turned; three days are kept, also over a restart"""
+    c = Case(dict(mode="manual", rpm=3000), load=lambda s: 60, naps=((100, 160),), wakes=False)
+    path = c.d.name + "/log/days.json"
+
+    def later(s):
+        c.hw.t, c.hw.t0 = c.hw.t + s, c.hw.t0 + s
+
+    day = lambda: time.strftime("%F", time.localtime(c.hw.t))
+    later(86400 - 330 - (c.hw.t - time.mktime((*time.localtime(c.hw.t)[:3], 0, 0, 0, 0, 0, -1))))  # shortly before midnight
+    c.go(50)
+    ok, one = not os.path.exists(path) or len(fan.days(c.p.log)) == 1, day()
+    c.go(60)
+    c.set(rpm=2000)  # while the controller sleeps
+    c.go(215)
+    a = fan.days(c.p.log)[one]
+    ok &= list(a["mode"]) == ["manual"] and a["load"] == {"60": sum(a["mode"].values())} and 300 <= a["load"]["60"] <= 331
+    ok &= a["fans"]["own"]["3000"] > 100 < a["fans"]["own"]["2000"] and abs(sum(a["temp"].values()) - a["load"]["60"]) < 1 and 30 < a["signs"]["asleep"] < 60
+    c.go(100)
+    two = day()
+    c.p.leave()
+    before = fan.days(c.p.log)
+    c.p = fp.Pilot(c.hw, c.d.name + "/log", c.d.name + "/run", c.conf)
+    c.go(60)
+    c.p.leave()
+    ok &= two > one and list(before) == [one, two] and 50 < fan.days(c.p.log)[two]["load"]["60"] - before[two]["load"]["60"] < 65
+    for _ in range(2):
+        later(86400)
+        c.go(20)
+    c.p.leave()
+    ok &= len(fan.days(c.p.log)) == 3 and one not in fan.days(c.p.log)
+    later(-9e8)  # the battery of the clock is empty
+    c.go(20)
+    later(9e8)
+    c.go(20)
+    c.p.leave()
+    ok &= len(fan.days(c.p.log)) == 3 and list(fan.days(c.p.log))[-1] == day()
+    for text in "", "[]", "null", '{"2026-12-26": []}', '{"2026-12-26": {"temp": 5}}', '{"2026-12-26": {"temp": {"x": 1}, "load": {}, "mode": {}, "signs": {}, "fans": {}}}':
+        with open(path, "w") as f:
+            f.write(text)
+        ok &= fan.days(c.p.log) == {}
+        fp.Pilot(c.hw, c.d.name + "/log", c.d.name + "/run", c.conf).tick()
+    return ok
+
+
+def telling():
+    """the report: fans with their models, days in few numbers, what went wrong; nothing about people and programs"""
+    old = fan.RUN, fan.LOG, fan.state, report.PREFS, fp.HWMON, fp.DMI
+    c = Case(dict(mode="quiet"), load=daily, odd=lambda s: 93.0 if 60 < s < 100 else None, naps=((200, 230),))
+    c.go(150)
+    c.p.ask("Тайная программа", 4000, 5)
+    c.set(mode="cool")
+    c.go(450)
+    c.p.note("error", text="OSError: [Errno 5] Input/output error")
+    c.p.remember(c.hw.now())
+    try:
+        fan.RUN, fan.LOG, fan.state = c.d.name + "/run", c.d.name + "/log", c.state
+        report.PREFS = c.d.name + "/prefs.json"
+        r = report.report()
+        d = r["days"][max(r["days"])]
+        ok = r["running"] and r["steers"] and [f["model"] for f in r["fans"]] == ["HP 925012-001"] and set(d["modes"]) == {"quiet", "cool"}
+        ok &= d["temp"]["low"] < d["temp"]["mean"] < d["temp"]["high"] == 93 and abs(sum(d["temp"]["minutes"].values()) - 10) < 0.5
+        ok &= d["fans"]["own"]["low"] < d["fans"]["own"]["mean"] < d["fans"]["own"]["high"] <= 5700 and d["hours"] == 0.2 and d["signs"]["hot"] > 0.4
+        ok &= r["events"]["asleep"]["times"] == 1 and r["events"]["asleep"]["seconds"] > 0 and len(r["errors"]) == 1 and "Errno 5" in r["errors"][0]
+        ok &= "Тайная" not in json.dumps(r, ensure_ascii=False) and "тест" not in json.dumps(r, ensure_ascii=False)
+
+        there = desktop(c.d.name, labels={1: "cpu_fan"})
+        fp.HWMON, fp.DMI = there["FP_HWMON"], there["FP_DMI"]
+        with tempfile.TemporaryDirectory() as e:
+            p = fp.Pilot(fp.Computer(), e + "/log", e + "/run", e + "/conf.json")
+            now = time.time()
+            p.hw.now = lambda: now
+            for _ in range(400):
+                now += 1
+                p.tick()
+            ids = [f["id"] for f in p.picture()["fans"]]
+            with open(report.PREFS, "w") as f:
+                json.dump(dict(fans={ids[0]: "noctua-nf-a14", ids[1]: 11, ids[2]: "nonsense", ids[3]: None}), f)
+            fan.LOG, fan.state = e + "/log", p.picture
+            r = report.report()
+            ok &= [f["model"] for f in r["fans"]] == ["Noctua NF-A14", "Осевой, 11 лопастей"] + [None] * 6 and r["steers"] is False and r["sensor"] == "k10temp"
+            ok &= len(r["days"][max(r["days"])]["fans"]) == 8 and len(json.dumps(r)) < 9000
+            env = dict(os.environ, FP_RUN=e + "/run", FP_LOG=e + "/log", HOME=e)
+            run = subprocess.run([ROOT + "/bin/fan-pilot", "report", "--json"], env=env, capture_output=True, text=True)
+            ok &= not run.returncode and run.stdout.count("\n") == 1 and json.loads(run.stdout)["days"] == r["days"]
+            env.update(FP_LOG=e + "/nothing", FP_RUN=e + "/nothing")
+            run = subprocess.run([ROOT + "/bin/fan-pilot", "report"], env=env, capture_output=True, text=True)
+            r = json.loads(run.stdout)
+        return ok and not run.returncode and r["running"] is False and not r["fans"] + r["errors"] and not r["days"]
+    finally:
+        fan.RUN, fan.LOG, fan.state, report.PREFS, fp.HWMON, fp.DMI = old
+
+
 def talking():
     """the socket: wishes, answers, rude visitors"""
     c = Case(clock=time.time)
@@ -549,7 +643,7 @@ def talks():
 
 
 TESTS = [scale, factory, presets, worst, at_once, gently, naps, deaf, lazy, nonsense, blind, asking, limits, anything, meddling,
-         saving, standing, heat, braking, records, talking, set_back, failing, strangers, everyone, watching, talks]
+         saving, standing, heat, braking, records, counting, telling, talking, set_back, failing, strangers, everyone, watching, talks]
 i, n = map(int, next((a for a in sys.argv[1:] if "/" in a), "0/1").split("/"))
 only = [a for a in sys.argv[1:] if "/" not in a]
 bad = 0

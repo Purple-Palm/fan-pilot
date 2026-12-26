@@ -136,6 +136,7 @@ say "the installed copy is the one from the project" test -z "$(for f in bin/fan
     cmp "$f" "$r/usr/local/lib/fan-pilot/${f##*/}" 2>&1; done)"
 say "the installed window draws all its screens" quiet user python3 -B /usr/local/lib/fan-pilot/ui.py --self-test 0/9
 say "the installed command finds its other half" quiet user fan-pilot check
+say "… and makes its report" quiet user fan-pilot report --json
 say "installs over itself" quiet user /tmp/project/install.sh
 files >"$t/f3"
 say "… and adds nothing" same f2 f3

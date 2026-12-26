@@ -13,6 +13,7 @@ line of safety (lib/fan.py: floor), whatever anybody has asked for; only the fac
   /etc/fan-pilot.json            the settings
   /run/fan-pilot/history.csv     every fifth second of the last twelve hours, in memory only
   /var/log/fan-pilot/log.jsonl   what has happened
+  /var/log/fan-pilot/days.json   how long it was how warm and turned how fast, on the last three days it was on
 """
 
 import contextlib, fcntl, glob, json, os, signal, socket, struct, subprocess, sys, threading, time
@@ -44,6 +45,7 @@ SOCKETS = "nct", "it8", "f7", "f8", "w83", "sch", "dme", "emc", "adt", "lm", "vt
 FLAGS, RPM, DIRECT, TAKEN, WANTED = 0x0F, 0x11, 0x14, 0x15, 0x19
 HOT = 90  # degrees C: what the journal calls overheating; it ends ten degrees below
 KEEP = 12 * 3600
+DAYS = 3
 
 
 def put(path, text, sync=False):
@@ -168,6 +170,7 @@ class Computer:
 
     steers = False
     all = ()
+    sensor = ""  # the chip that tells the temperature
 
     def __init__(self):
         self.sensors()
@@ -180,7 +183,8 @@ class Computer:
         d = {}
         for h in sorted(glob.glob(HWMON + "/hwmon*")):
             d.setdefault(text(h + "/name"), h)
-        self.chip = next((d[n] for n in PROCESSOR if n in d and os.path.exists(d[n] + "/temp1_input")), "") + "/temp1_input"
+        self.sensor = next((n for n in PROCESSOR if n in d and os.path.exists(d[n] + "/temp1_input")), "")
+        self.chip = d.get(self.sensor, "") + "/temp1_input"
         self.gpu = d.get("amdgpu", "")
         self.card = next(iter(glob.glob("/sys/class/drm/card?/device/gpu_busy_percent")), "")
 
@@ -320,7 +324,7 @@ class Pilot:
         self.asked = {}  # when a program's wish was last written down
         now = hw.now()
         self.before = "auto"  # the mode before this one
-        self.at = self.since = self.good_at = self.moved = self.sent = self.shown = now
+        self.at = self.since = self.good_at = self.moved = self.sent = self.shown = self.counted = now
         self.temp = self.soft = None
         self.odd = 0
         self.glide = None  # where a curve has brought the fan so far
@@ -336,6 +340,7 @@ class Pilot:
         self.warm = 0
         self.busy = (0, [], {}, 0)
         self.history = 0
+        self.days = fan.days(log)
         os.makedirs(run, exist_ok=True)
         os.makedirs(log, exist_ok=True)
 
@@ -576,7 +581,7 @@ class Pilot:
         if d >= -1:
             return
         with self.lock:
-            for k in "since", "good_at", "moved", "sent", "shown", "woken", "still", "asleep", "said_deaf", "unsaved":
+            for k in "since", "good_at", "moved", "sent", "shown", "counted", "woken", "still", "asleep", "said_deaf", "unsaved":
                 if getattr(self, k):
                     setattr(self, k, getattr(self, k) + d)
             self.asks = {who: (rpm, end + d) for who, (rpm, end) in self.asks.items()}
@@ -667,6 +672,7 @@ class Pilot:
             cap=self.cap,
             settings=s,
             steers=self.steers,
+            sensor=self.hw.sensor,
             fans=list(self.hw.all),
             machine=self.hw.machine,
         )
@@ -674,8 +680,11 @@ class Pilot:
     def show(self, now):
         p = self.picture()
         put(os.path.join(self.run_, "state.json"), json.dumps(p, ensure_ascii=False))
-        if now - self.shown >= 4.9 and p["temp"] is not None:
-            self.shown = now
+        if now - self.shown < 4.9:
+            return
+        self.count(p, now, min(10, now - self.shown))
+        self.shown = now
+        if p["temp"] is not None:
             path = os.path.join(self.run_, "history.csv")
             target = "" if p["target"] is None else p["target"]
             with open(path, "a") as f:
@@ -684,6 +693,28 @@ class Pilot:
             self.history += 1
             if self.history % 720 == 1:
                 self.forget(path, now)
+
+    def count(self, p, now, s):
+        """Another s seconds of this day at this temperature and these speeds. `report` tells it. It is kept on the disk, because that
+        is usually asked soon after a start."""
+        today = time.strftime("%F", time.localtime(now))
+        d = self.days[today] = self.days.pop(today, None) or dict(temp={}, load={}, mode={}, signs={}, fans={})
+        signs = dict(hot=p["hot"], slowed=p["cap"], asleep=p["asleep"] is not None)
+        seen = [(d["load"], round(p["load"], -1)), (d["mode"], p["mode"]), *((d["signs"], k) for k, v in signs.items() if v)]
+        if p["temp"] is not None:
+            seen.append((d["temp"], round(p["temp"])))
+        seen += [(d["fans"].setdefault(f["id"], {}), round(f["rpm"], -2)) for f in p["fans"] if f["rpm"] is not None and not f["empty"]]
+        for where, what in seen:
+            where[str(what)] = round(where.get(str(what), 0) + s, 1)
+        for old in list(self.days)[:-DAYS]:  # the last ones that were lived, not the highest dates: a clock may be wrong for a while
+            del self.days[old]
+        if now - self.counted >= 300:
+            self.remember(now)
+
+    def remember(self, now):
+        self.counted = now
+        with contextlib.suppress(OSError):  # a full disk is no reason to stop
+            put(os.path.join(self.log, "days.json"), json.dumps(self.days))
 
     def forget(self, path, now):
         """Once an hour: only the last twelve hours stay."""
@@ -760,6 +791,7 @@ class Pilot:
             self.hw.auto()
         finally:
             self.save(True)
+            self.remember(self.hw.now())
             self.note("stop", steers=self.steers)
             for name in ("state.json", "control"):
                 with contextlib.suppress(OSError):
@@ -834,6 +866,7 @@ USAGE = """Использование: fan-pilot КОМАНДА
   settings              настройки в формате JSON
   set имя=число ...     изменить настройки: rpm, pace, guard, keep
   log                   журнал событий
+  report                сведения о работе программы для отчёта хаба (с --json в одну строку)
   check                 что доступно на этом компьютере: управление или только наблюдение
                         (check control: код возврата 1, если управление недоступно)
 Служба: sudo systemctl start | stop fan-pilot. Если она остановлена, кулером управляет прошивка."""
@@ -880,6 +913,11 @@ def main():
     elif cmd == "log":
         for r in fan.events():
             print(r["at"] + "  " + ". ".join(filter(None, fan.words(r))))
+    elif cmd == "report" and rest in ([], ["--json"]):
+        import report
+
+        d = report.report()
+        print(json.dumps(d) if rest else json.dumps(d, ensure_ascii=False, indent=1))
     elif cmd == "check" and rest in ([], ["control"]):
         print(stranger() or "Ноутбук поддерживается: доступны управление и наблюдение")
         sys.exit(bool(rest and stranger()))

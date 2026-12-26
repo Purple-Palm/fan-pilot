@@ -206,6 +206,24 @@ def events():
     return out
 
 
+def days(log=None):
+    """What the service has counted on the last days it ran: {day: {"temp": {degree: seconds}, "load": {percent: seconds}, "mode": ...,
+    "signs": {"hot", "slowed" or "asleep": seconds}, "fans": {id: {speed: seconds}}}}."""
+    count = lambda t, name=str: {name(k): float(v) for k, v in t.items()}
+    number = lambda k: str(int(k))
+    try:
+        with open(os.path.join(log or LOG, "days.json")) as f:
+            return {
+                day: dict(
+                    temp=count(d["temp"], number), load=count(d["load"], number), mode=count(d["mode"]), signs=count(d["signs"]),
+                    fans={k: count(t, number) for k, t in d["fans"].items()},
+                )
+                for day, d in json.load(f).items()
+            }  # fmt: skip
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
 def num(v):
     """5700 -> 5 700, with a narrow space that never breaks a line."""
     return f"{v:,.0f}".replace(",", "\u202f").replace("-", "−")

@@ -66,7 +66,7 @@ fi
 
 # ── the program ──
 sudo install -Dm755 -t /usr/local/bin bin/fan-pilot bin/fan-pilot-app
-put -t $LIB lib/{fan,draw,window,charts,models,rotor,fans,ui,tray}.py
+put -t $LIB lib/{fan,draw,window,charts,models,report,rotor,fans,ui,tray}.py
 sudo install -Dm755 -t $LIB uninstall.sh
 put -t /etc/systemd/system share/systemd/fan-pilot.service
 sudo systemctl daemon-reload

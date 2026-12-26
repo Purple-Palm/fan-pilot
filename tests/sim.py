@@ -21,7 +21,7 @@ fan = fp.fan
 
 
 class Fake:
-    steers, hot = True, fp.HOT
+    steers, hot, sensor = True, fp.HOT, "k10temp"
     machine = dict(vendor="HP", product="HP Laptop 15-bw0xx", board="8332", portable=True)
 
     @property
