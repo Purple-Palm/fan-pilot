@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Fan Pilot
+Comment=Кулер, температура и нагрузка процессора
+Exec=fan-pilot-app
+Icon=fanpilot
+Terminal=false
+Categories=Utility;System;
+Keywords=fan;cooler;temperature;кулер;вентилятор;температура;процессор;

@@ -1,0 +1,769 @@
+#!/usr/bin/python3 -IB
+"""fan-pilot: the laptop's fan in your own hands, with the temperature and the load of the processor next to it.
+
+The laptop's own firmware does the switching (HP WMI command 0x23, ACPI method STDC). Whatever happens, the fan goes back
+to the factory automatic: on exit, by systemd after a crash or a hang, and before the first command of every start.
+It works only on the laptops listed in LAPTOPS; on any other one it reads nothing and sends nothing.
+
+One service runs all the time (systemd: fan-pilot.service). Once a second it reads the sensors, decides on a speed and
+writes /run/fan-pilot/state.json. The window, the icon in the tray and other programs read that file and send their wishes
+to the socket /run/fan-pilot/control, one line of JSON each. When the processor is hot the fan is never slower than the
+line of safety (lib/fan.py: floor), whatever anybody has asked for; only the factory automatic is left alone.
+  /etc/fan-pilot.json            the settings
+  /run/fan-pilot/history.csv     every fifth second of the last twelve hours, in memory only
+  /var/log/fan-pilot/log.jsonl   what has happened
+"""
+
+import contextlib, fcntl, glob, json, os, signal, socket, struct, subprocess, sys, threading, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+# fan.py: installed or in the project folder
+sys.path.insert(
+    0, HERE + ("/../lib/fan-pilot" if os.path.exists(HERE + "/../lib/fan-pilot") else "/../lib")
+)
+import fan
+from fan import CURVES, LOG, MODES, PACE, RUN, SPEED, TOP, along, floor, num, step
+
+# Laptops on which the commands below have been checked: maker and board, as DMI names them. On another one the same
+# calls could mean something else.
+LAPTOPS = {("HP", "8332"): "HP Laptop 15-bw0xx"}
+
+EC = "/sys/kernel/debug/ec/ec0/io"
+CALL = "/proc/acpi/call"
+LOCK = "/run/lock/acpi_call.lock"
+CONF = os.environ.get("FP_CONF", "/etc/fan-pilot.json")
+# the controller's registers: switches, speed in hundreds, a direct setting (used only to wake it), "somebody has set the
+# speed", and that speed
+FLAGS, RPM, DIRECT, TAKEN, WANTED = 0x0F, 0x11, 0x14, 0x15, 0x19
+HOT, COOLED = 90, 80  # degrees C: what the journal calls overheating, and its end
+KEEP = 12 * 3600
+
+
+def put(path, text, sync=False):
+    """Replaces a file in one step, so a reader never sees half of it."""
+    with open(path + ".new", "w") as f:
+        f.write(text)
+        if sync:
+            f.flush()
+            os.fsync(f.fileno())
+    os.chmod(path + ".new", 0o644)
+    os.replace(path + ".new", path)
+
+
+def number(path, k=1):
+    try:
+        with open(path) as f:
+            return int(f.read()) / k
+    except (OSError, ValueError):
+        return None
+
+
+def dmi(name):
+    try:
+        with open("/sys/class/dmi/id/" + name) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def stranger():
+    """Why this laptop gets no commands, or None if it is a known one."""
+    if (dmi("sys_vendor"), dmi("board_name")) in LAPTOPS:
+        return None
+    name = " ".join(filter(None, (dmi("product_name"), dmi("board_name") and f"(плата {dmi('board_name')})")))
+    return (
+        f"Этот ноутбук пока не поддерживается: {name or 'модель неизвестна'}. "
+        "Команды кулера проверены только на "
+        + ", ".join(f"{model} (плата {board})" for (_, board), model in LAPTOPS.items())
+        + ". Ничего не отправлено"
+    )
+
+
+@contextlib.contextmanager
+def turn(longest=1.0):
+    """/proc/acpi/call has a single place for the answer, and other programs use it too, so everybody waits for his turn.
+    Not for long: a stuck program must not keep the fan from getting its command."""
+    f = None
+    try:
+        try:
+            f = open(LOCK)
+        except FileNotFoundError:
+            f = os.fdopen(os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o644), "w")
+        end = time.monotonic() + longest
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > end:
+                    break
+                time.sleep(0.01)
+    except OSError:
+        pass  # without the lock is still better than not at all
+    try:
+        yield
+    finally:
+        if f:
+            f.close()
+
+
+class Laptop:
+    """The real hardware. There is no such object on a laptop nobody has checked."""
+
+    def __init__(self):
+        if stranger():
+            raise SystemExit(stranger())
+        self.sensors()
+        self.before = None
+        self.cores = os.cpu_count() or 1
+
+    def sensors(self):
+        d = {}
+        for h in glob.glob("/sys/class/hwmon/hwmon*"):
+            with contextlib.suppress(OSError), open(h + "/name") as f:
+                d.setdefault(f.read().strip(), h)
+        self.k10 = d.get("k10temp", "") + "/temp1_input"
+        self.gpu = d.get("amdgpu", "")
+        self.card = next(iter(glob.glob("/sys/class/drm/card?/device/gpu_busy_percent")), "")
+
+    def temp(self):
+        t = number(self.k10, 1000)
+        if t is None:
+            self.sensors()  # its driver has been loaded again and has a new number
+        return t
+
+    def look(self):
+        """The controller: the real speed, and whether and what it has been told."""
+        with open(EC, "rb", buffering=0) as f:
+
+            def r(at):
+                f.seek(at)
+                return f.read(1)[0]
+
+            return dict(rpm=r(RPM) * 100, taken=r(TAKEN), wanted=r(WANTED))
+
+    def call(self, arg):
+        with turn():
+            with open(CALL, "w") as f:
+                f.write("\\_SB.WMID.STDC 0x%x" % arg)
+            with open(CALL) as f:
+                r = f.read()
+        if "Error" in r:
+            raise RuntimeError("прошивка ответила: " + r.strip("\0\n "))
+
+    def fan(self, v):
+        self.call(v << 16 | 0x123)
+
+    def auto(self):
+        self.call(0x1AA)
+
+    def wake(self):
+        """The part of the controller that runs the fan falls asleep now and then, for up to two minutes: commands wait, the
+        speed stands still, the factory automatic does nothing either. Touching this switch for a moment starts it
+        again (found 2026-12-25)."""
+        with open(EC, "r+b", buffering=0) as f:
+
+            def r(at):
+                f.seek(at)
+                return f.read(1)[0]
+
+            def w(at, v):
+                f.seek(at)
+                f.write(bytes([v]))
+
+            flags = r(FLAGS) & ~8
+            w(DIRECT, max(12, min(54, r(RPM))))  # goes on at about the same speed meanwhile
+            try:
+                w(FLAGS, flags | 8)
+                time.sleep(0.06)
+            finally:
+                w(FLAGS, flags)
+                w(DIRECT, 0)
+
+    def load(self):
+        """Load in percent, the same for every core with its frequency, the graphics part, the frequency allowed."""
+        now = []
+        with open("/proc/stat") as f:
+            for line in f:
+                if not line.startswith("cpu"):
+                    break
+                v = [int(q) for q in line.split()[1:9]]
+                now.append((sum(v) - v[3] - v[4], sum(v)))
+        old, self.before = self.before or now, now
+        part = [
+            max(0, min(100, round(100 * (b[0] - a[0]) / (b[1] - a[1])))) if b[1] > a[1] else 0
+            for a, b in zip(old, now)
+        ] or [0]
+        mhz = [
+            number(f"/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq", 1000)
+            for i in range(len(part) - 1)
+        ]
+        gpu = dict(
+            load=number(self.card) if self.card else None,
+            temp=number(self.gpu + "/temp1_input", 1000) if self.gpu else None,
+            mhz=number(self.gpu + "/freq1_input", 1e6) if self.gpu else None,
+        )
+        # what the cores may reach without the short boost
+        most = number("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", 1000) or 0
+        return part[0], [[p, m and round(m)] for p, m in zip(part[1:], mhz)], gpu, round(most)
+
+    def now(self):
+        return time.time()
+
+
+class Pilot:
+    """Decides. It knows nothing about the hardware except what `hw` tells, so it can be tried out on a pretended one."""
+
+    def __init__(self, hw, log=LOG, run=RUN, conf=CONF):
+        self.hw = hw
+        self.log = log
+        self.run_ = run
+        self.conf = conf
+        self.lock = threading.RLock()
+        self.poke = threading.Event()
+        self.set_up = self.load_settings()
+        if not self.set_up["keep"]:
+            self.set_up["mode"] = "auto"
+        self.saved = json.dumps(self.set_up)
+        self.unsaved = None
+        self.asks = {}
+        self.asked = {}  # when a program's wish was last written down
+        now = hw.now()
+        self.before = "auto"  # the mode before this one
+        self.at = self.since = self.good_at = self.moved = self.sent = self.shown = now
+        self.temp = self.soft = None
+        self.odd = 0
+        self.glide = None  # where a curve has brought the fan so far
+        self.value = self.told = None  # what the controller has been told, None: the factory automatic
+        self.rpm = 0
+        self.x = {}
+        self.woken = self.said_deaf = self.still = 0.0
+        self.asleep = None
+        self.wakes = 0
+        self.wake_error = ""
+        self.trouble = None
+        self.hot = None
+        self.warm = 0
+        self.busy = (0, [], {}, 0)
+        self.history = 0
+        os.makedirs(run, exist_ok=True)
+        os.makedirs(log, exist_ok=True)
+
+    # ── what is kept ──
+    def load_settings(self):
+        try:
+            with open(self.conf) as f:
+                return fan.settings(json.load(f))
+        except (OSError, ValueError):
+            return fan.settings()
+
+    def save(self, force=False):
+        """A slider changes a setting many times a second; the disk hears of it when it has come to rest."""
+        with self.lock:
+            text = json.dumps(self.set_up)
+            if text == self.saved:
+                self.unsaved = None
+                return
+            now = self.hw.now()
+            self.unsaved = self.unsaved or now
+            if force or now - self.unsaved > 3:
+                put(self.conf, json.dumps(self.set_up, indent=1, ensure_ascii=False) + "\n", True)
+                self.saved, self.unsaved = text, None
+
+    def note(self, what, **more):
+        now = self.hw.now()
+        r = dict(at=time.strftime("%F %T", time.localtime(now)), t=round(now), what=what, **more)
+        p = os.path.join(self.log, "log.jsonl")
+        with contextlib.suppress(OSError):
+            if os.path.exists(p) and os.path.getsize(p) > 400_000:
+                os.replace(p, p + ".1")
+            with open(p, "a") as f:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        print(". ".join(filter(None, fan.words(r))), flush=True)
+
+    # ── wishes ──
+    def ask(self, who, rpm, seconds):
+        """Another program needs the fan not slower than this for a while."""
+        if not isinstance(who, str) or not 1 <= len(who) <= 40 or not who.isprintable():
+            raise ValueError("не подходит: who")
+        if type(rpm) not in (int, float) or not 0 <= rpm <= 10000:
+            raise ValueError("не подходит: rpm")
+        if type(seconds) not in (int, float) or not 0 <= seconds <= 60:
+            raise ValueError("не подходит: seconds")
+        with self.lock:
+            now = self.hw.now()
+            old = self.asks.get(who)
+            if not rpm or not seconds:
+                self.asks.pop(who, None)
+                return
+            if who not in self.asks and len(self.asks) >= 16:
+                raise ValueError("слишком много просьб")
+            rpm = min(TOP, round(rpm))
+            fresh = not old or old[1] < now
+            self.asks[who] = (rpm, now + max(1, seconds))
+            if fresh and now - self.asked.get(who, 0) > 600:
+                self.note("ask", who=who, rpm=rpm)
+            self.asked[who] = now
+
+    def change(self, new, who=""):
+        with self.lock:
+            old = self.set_up
+            s = fan.merge(old, new)
+            self.set_up = s
+            if "rpm" in new and "mode" not in new and old["mode"] != "manual":
+                pass  # a speed for later
+            if s["mode"] != old["mode"]:
+                self.before = old["mode"]
+                self.since = self.hw.now()
+                self.glide = None
+                more = dict(rpm=s["rpm"]) if s["mode"] == "manual" else {}
+                self.note("mode", mode=s["mode"], who=who, **more)
+            elif s["curve"] != old["curve"] or s["pace"] != old["pace"]:
+                self.glide = None if s["mode"] == "curve" else self.glide
+
+    def answer(self, line):
+        try:
+            d = json.loads(line)
+            if not isinstance(d, dict):
+                raise ValueError("нужен объект JSON")
+            cmd = d.pop("cmd", None)
+            if cmd == "ask":
+                self.ask(d.get("who"), self.speed(d.get("rpm")), d.get("seconds", 10))
+            elif cmd == "set":
+                who = d.pop("who", "")
+                self.change(d, who if isinstance(who, str) and len(who) <= 40 and who.isprintable() else "")
+            elif cmd != "state":
+                raise ValueError("неизвестная команда")
+        except (ValueError, TypeError, RecursionError) as e:
+            text = "не разобрал" if isinstance(e, (json.JSONDecodeError, UnicodeDecodeError)) else str(e)
+            return dict(ok=False, error=text or "не разобрал")
+        if cmd == "state":
+            return dict(ok=True, state=self.picture())
+        self.poke.set()
+        return dict(ok=True, settings=self.set_up)
+
+    @staticmethod
+    def speed(v):
+        """3500, or '60%' of the fastest."""
+        if isinstance(v, str) and v.endswith("%") and v[:-1].isascii() and v[:-1].isdigit():
+            return TOP * min(100, int(v[:-1])) / 100
+        return v
+
+    # ── once a second ──
+    def feel(self, now, dt):
+        """The temperature, without the single nonsense readings this sensor gives now and then (0, −49, a jump that is gone a
+        second later). A real jump lasts longer than two readings."""
+        raw = self.hw.temp()
+        sane = raw is not None and 5 < raw < 125
+        if sane and (self.temp is None or abs(raw - self.temp) <= 25 or self.odd >= 2):
+            self.temp = raw
+            self.odd = 0
+            self.good_at = now
+        else:
+            self.odd += 1
+        if self.temp is not None:
+            up, down = PACE[self.set_up["pace"]][:2]
+            if self.soft is None:
+                self.soft = self.temp
+            tau = up if self.temp > self.soft else down
+            self.soft += (self.temp - self.soft) * min(1, dt / tau)
+
+    def follow(self, points, dt):
+        """The speed a curve wants, without hurry and without twitching: it rises at once and calmly, and falls only when the
+        difference is worth it."""
+        want = round(along(points, self.soft) / 100) * 100
+        rise, fall = PACE[self.set_up["pace"]][2:]
+        g = self.glide
+        if g is None:
+            g = want
+        elif want > g + 100 or want == TOP or want > g and want == points[-1][1]:
+            g = min(want, g + rise * dt) if want > g else g
+        elif want < g - 200 or want < g and want == points[0][1]:
+            g = max(want, g - fall * dt)
+        self.glide = g
+        return g
+
+    def wish(self, now, dt):
+        """The speed the fan should have now, or None: the factory automatic."""
+        with self.lock:
+            s = self.set_up
+            for who in [w for w, (_, end) in self.asks.items() if end <= now]:
+                del self.asks[who]
+            asked = max((r for r, _ in self.asks.values()), default=0)
+            mode = s["mode"]
+        if self.temp is None or now - self.good_at > 5:
+            return None  # blind: the firmware has a sensor of its own
+        if mode == "auto" and not asked:
+            self.glide = None
+            return None
+        if mode == "max":
+            return TOP
+        if mode == "manual":
+            v = s["rpm"]
+        else:
+            v = self.follow(s["curve"] if mode == "curve" else CURVES.get(mode, CURVES["cool"]), dt)
+        return max(v, asked, floor(self.temp, s["guard"]))
+
+    def steer(self, want, now):
+        v = None if want is None else step(want)
+        if v != self.value:
+            lost = False
+        else:  # somebody else has set it, or it has forgotten after a sleep of the laptop
+            x = self.x
+            lost = bool(x) and (
+                bool(x["taken"]) != (v is not None) or v is not None and x["wanted"] != v
+            )
+            if not lost or now - self.sent < 2:
+                return
+        self.hw.auto() if v is None else self.hw.fan(v)
+        if not lost:
+            self.value = v
+        self.sent = now
+
+    def watch(self, now):
+        """Does the fan do what it has been told?"""
+        rpm = self.x["rpm"]
+        if rpm != self.rpm:
+            self.moved = now
+        self.rpm = rpm
+        told = SPEED[self.value] if self.value is not None else None
+        off = told is not None and abs(rpm - told) >= 300
+        quiet = now - max(self.moved, self.sent, self.woken)
+        # hot, and the factory automatic has not moved the fan for a long time
+        lazy = told is None and (self.temp or 0) >= 78 and rpm < 5000 and quiet >= 12
+        if off and quiet >= 2.5 or lazy:
+            if self.asleep is None:
+                self.asleep = max(self.moved, self.sent) if off else now - quiet
+            if now - self.woken >= (4 if self.tries < 5 else 20):
+                self.tries += 1
+                self.woken = now
+                try:
+                    self.hw.wake()
+                    self.wake_error = ""
+                except OSError as e:
+                    self.wake_error = str(e)
+            if now - self.asleep > 45 and self.said_deaf != self.asleep:
+                self.said_deaf = self.asleep
+                self.note("deaf", seconds=round(now - self.asleep))
+        elif self.asleep is not None and (not off or rpm and quiet < 1.5 and now - self.woken > 2.5):
+            self.wakes += 1
+            self.note("asleep", seconds=round(now - self.asleep))
+            self.asleep = None
+            self.tries = 0
+        # told to turn, awake, and yet not turning
+        if told and rpm == 0 and now - max(self.sent, self.woken) > 3:
+            self.still = self.still or now
+            if now - self.still > 9 and self.trouble != "still":
+                self.trouble = "still"
+                self.note("still")
+        elif rpm:
+            if self.trouble == "still":
+                self.trouble = None
+                self.note("turns")
+            self.still = 0.0
+
+    tries = 0
+    cap = slow = 0
+
+    def brake(self):
+        """Hot, fully busy, and yet slower than allowed: the processor protects itself, a faster fan would help. In MHz, or 0."""
+        total, cores, _, most = self.busy
+        mhz = [m for _, m in cores if m]
+        now = sum(mhz) / len(mhz) if mhz else 0
+        held = total >= 90 and (self.temp or 0) >= 70 and 0 < now < most * 0.93
+        self.slow = min(6, self.slow + 1) if held else max(0, self.slow - 1)
+        self.cap = round(now) if held and self.slow >= 3 else self.cap if self.slow >= 3 else 0
+
+    def alarm(self, now):
+        if now - self.good_at > 5 or self.temp is None:
+            if self.trouble != "blind":
+                self.trouble = "blind"
+                self.note("blind")
+            return
+        if self.trouble == "blind":
+            self.trouble = None
+            self.note("sees")
+        t = self.temp
+        self.warm = self.warm + 1 if t >= HOT else 0
+        if self.hot:
+            self.hot["top"] = max(self.hot["top"], t)
+            if t <= COOLED:
+                self.note("cooled", seconds=round(now - self.hot["t"]), top=self.hot["top"])
+                self.hot = None
+        elif self.warm >= 3:
+            self.hot = dict(t=now, top=t)
+            self.note("hot", temp=t, rpm=self.rpm)
+
+    def tick(self, whole=True):
+        """One round. After a wish from the window only the decision is made again, so that it answers at once; the load of
+        the processor needs its full second."""
+        now = self.hw.now()
+        dt = min(5.0, max(0.0, now - self.at))
+        self.at = now
+        self.feel(now, dt)
+        self.x = self.hw.look()
+        want = self.wish(now, dt)
+        self.steer(want, now)
+        self.watch(now)
+        self.want = want
+        if whole:
+            self.busy = self.hw.load()
+            self.brake()
+            self.alarm(now)
+        self.show(now)
+        self.save()
+        return want
+
+    want = None
+
+    # ── what others see ──
+    def picture(self):
+        now = self.at
+        total, cores, gpu, _ = self.busy
+        with self.lock:
+            asks = [
+                dict(who=w, rpm=r, left=round(end - now, 1))
+                for w, (r, end) in sorted(self.asks.items())
+                if end > now
+            ]
+            s = dict(self.set_up)
+        return dict(
+            t=round(now, 2),
+            temp=self.temp if self.temp is None else round(self.temp, 1),
+            rpm=self.rpm,
+            target=None if self.value is None else SPEED[self.value],
+            mode=s["mode"],
+            before=self.before,
+            asks=asks,
+            soft=self.soft and round(self.soft, 1),
+            floor=0 if self.temp is None else round(floor(self.temp, s["guard"])),
+            since=round(self.since),
+            asleep=None if self.asleep is None else round(now - self.asleep, 1),
+            wakes=self.wakes,
+            wake_error=self.wake_error,
+            trouble=self.trouble,
+            hot=bool(self.hot),
+            load=total,
+            cores=cores,
+            gpu=gpu,
+            cap=self.cap,
+            settings=s,
+        )
+
+    def show(self, now):
+        p = self.picture()
+        put(os.path.join(self.run_, "state.json"), json.dumps(p, ensure_ascii=False))
+        if now - self.shown >= 4.9 and p["temp"] is not None:
+            self.shown = now
+            path = os.path.join(self.run_, "history.csv")
+            target = "" if p["target"] is None else p["target"]
+            with open(path, "a") as f:
+                f.write(f"{now:.0f},{p['temp']},{p['rpm']},{target},{p['load']},{p['mode']}\n")
+            os.chmod(path, 0o644)
+            self.history += 1
+            if self.history % 720 == 1:
+                self.forget(path, now)
+
+    def forget(self, path, now):
+        """Once an hour: only the last twelve hours stay."""
+        with open(path) as f:
+            lines = f.readlines()
+        first = next((i for i, l in enumerate(lines) if float(l.split(",")[0]) > now - KEEP), 0)
+        if first > 100:
+            put(path, "".join(lines[first:]))
+
+    # ── the whole life of the service ──
+    def serve(self):
+        """Listens in a thread of its own: a slow or rude visitor cannot hold up the fan."""
+        path = os.path.join(self.run_, "control")
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(path)
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(path)
+        os.chmod(path, 0o666)
+        s.listen(16)
+
+        def listen():
+            while True:
+                try:
+                    c, _ = s.accept()
+                except OSError:
+                    time.sleep(0.2)
+                    continue
+                with contextlib.suppress(OSError), c:
+                    c.settimeout(1)
+                    uid = struct.unpack("3i", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+                    if uid and (uid < 1000 or uid >= 65534) and uid != os.getuid():
+                        continue  # people and root, not the accounts of other services
+                    got = b""
+                    end = time.monotonic() + 1
+                    while b"\n" not in got and len(got) < 8192 and time.monotonic() < end:
+                        part = c.recv(4096)
+                        if not part:
+                            break
+                        got += part
+                    c.sendall(json.dumps(self.answer(got.split(b"\n")[0]), ensure_ascii=False).encode() + b"\n")
+
+        threading.Thread(target=listen, daemon=True).start()
+
+    period = 1.0
+
+    def run(self, until=lambda: False):
+        self.hw.auto()  # whatever an earlier life has left behind
+        self.note("start", mode=self.set_up["mode"])
+        self.serve()
+        notify("READY=1")
+        bad = 0
+        nxt = time.monotonic()
+        while not until():
+            try:
+                whole = time.monotonic() >= nxt
+                self.tick(whole)
+                bad = 0
+            except (OSError, RuntimeError) as e:
+                bad += 1
+                if bad == 1:
+                    self.note("error", text=f"{type(e).__name__}: {e}")
+                if bad >= 5:
+                    raise  # systemd gives the fan back to the firmware and starts afresh
+                whole = True
+            notify(f"WATCHDOG=1\nSTATUS={self.brief()}")
+            if whole:
+                nxt = max(nxt + self.period, time.monotonic() + self.period / 5)
+            self.poke.wait(max(0, nxt - time.monotonic()))
+            self.poke.clear()
+
+    def leave(self):
+        try:
+            self.hw.auto()
+        finally:
+            self.save(True)
+            self.note("stop")
+            for name in ("state.json", "control"):
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(self.run_, name))
+
+    def brief(self):
+        t = "…" if self.temp is None else f"{self.temp:.0f} °C"
+        return f"{MODES[self.set_up['mode']]}: процессор {t}, кулер {self.rpm} об/мин"
+
+
+def notify(msg):
+    p = os.environ.get("NOTIFY_SOCKET")
+    if p:
+        with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(msg.encode(), "\0" + p[1:] if p[0] == "@" else p)
+
+
+def modules():
+    """ec_sys reads the controller, and with write_support it can also wake it; acpi_call talks to the firmware."""
+    subprocess.run(["modprobe", "-a", "ec_sys", "acpi_call"], stderr=subprocess.DEVNULL)
+    with contextlib.suppress(OSError):
+        subprocess.run(["mountpoint", "-q", "/sys/kernel/debug"]).returncode and subprocess.run(
+            ["mount", "-t", "debugfs", "debugfs", "/sys/kernel/debug"]
+        )
+
+
+def say(d):
+    """status, in words"""
+    if not d:
+        print("Служба не запущена, кулером управляет прошивка. Запустить: sudo systemctl start fan-pilot")
+        return
+    m = d["mode"]
+    goal = "решает прошивка" if d["target"] is None else f"цель {num(d['target'])}"
+    print(
+        f"Режим «{MODES[m]}». Кулер {num(d['rpm'])} об/мин, {goal}. Процессор"
+        f" {'…' if d['temp'] is None else f'{d['temp']:.0f} °C'}, нагрузка {d['load']} %"
+    )
+    for a in d["asks"]:
+        print(f"{a['who']} просит не медленнее {num(a['rpm'])} об/мин ещё {a['left']:.0f} с")
+    if d["asleep"] is not None:
+        print(f"Контроллер не слушается уже {fan.lasted(d['asleep'])}, бужу его")
+    if d["trouble"]:
+        print(". ".join(filter(None, fan.words(dict(what=d["trouble"])))))
+
+
+USAGE = """fan-pilot КОМАНДА
+  status                что сейчас (то же самое без команды)
+  auto                  кулером управляет прошивка, как с завода
+  quiet | cool | max    тихо, прохладно, на полную
+  manual 3000           постоянная скорость, об/мин
+  curve                 своя кривая: скорость по температуре
+  curve 40:1500 60:2600 80:5700
+                        задать её точки: °C:об/мин
+  ask ИМЯ 3500 10       просьба программы: 10 секунд не медленнее 3500 об/мин (можно 60%); 0 снимает
+  settings              настройки
+  set имя=число ...     изменить: rpm, pace, guard, keep
+  log                   журнал словами
+  check                 подходит ли этот ноутбук
+Служба: sudo systemctl start | stop fan-pilot. Пока она стоит, кулером управляет прошивка."""
+
+
+def wish(**what):
+    r = fan.send(**what)
+    if not r.get("ok"):
+        sys.exit(f"Не получилось: {r.get('error', 'нет ответа')}")
+    return r
+
+
+def main():
+    a = sys.argv[1:] or ["status"]
+    cmd, rest = a[0], a[1:]
+    whole = lambda v: int(v) if v.isascii() and v.isdigit() else sys.exit(f"Не подходит: {v}")
+    if cmd == "status":
+        say(fan.state())
+    elif cmd in ("auto", "quiet", "cool", "max") and not rest:
+        wish(cmd="set", mode=cmd, who="команда")
+        print(f"Режим «{MODES[cmd]}»")
+    elif cmd == "manual" and len(rest) <= 1:
+        r = wish(cmd="set", mode=cmd, who="команда", **(dict(rpm=whole(rest[0])) if rest else {}))
+        print(f"Режим «{MODES[cmd]}», {num(r['settings']['rpm'])} об/мин")
+    elif cmd == "curve":
+        try:
+            points = [[int(v) for v in p.split(":")] for p in rest]
+        except ValueError:
+            sys.exit("Точки кривой пишутся так: 40:1500 60:2600 80:5700")
+        r = wish(cmd="set", mode=cmd, who="команда", **(dict(curve=points) if rest else {}))
+        print(f"Режим «{MODES[cmd]}»: " + ", ".join(f"{t} °C {num(v)}" for t, v in r["settings"]["curve"]))
+    elif cmd == "ask" and len(rest) in (2, 3):
+        rpm = rest[1] if rest[1].endswith("%") else whole(rest[1])
+        wish(cmd="ask", who=rest[0], rpm=rpm, seconds=whole(rest[2]) if len(rest) > 2 else 10)
+    elif cmd == "settings":
+        d = fan.state()
+        print(json.dumps(d["settings"] if d else fan.settings(), ensure_ascii=False))
+    elif cmd == "set" and rest:
+        new = {}
+        for p in rest:
+            k, _, v = p.partition("=")
+            new[k] = whole(v)
+        wish(cmd="set", who="команда", **new)
+    elif cmd == "log":
+        for r in fan.events():
+            print(r["at"] + "  " + ". ".join(filter(None, fan.words(r))))
+    elif cmd in ("check", "run", "reset") and not rest:
+        if stranger():
+            print(stranger(), file=sys.stderr)
+            sys.exit(cmd != "reset")  # nothing to put right on a laptop that has never got a command
+        if cmd == "check":
+            print("Ноутбук подходит")
+            return
+        if os.geteuid():
+            os.execvp("sudo", ["sudo", "-n", os.path.realpath(__file__), *a])
+        modules()
+        if cmd == "reset":
+            Laptop().auto()
+            print("Кулером управляет прошивка")
+            return
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        p = Pilot(Laptop())
+        try:
+            p.run()
+        finally:
+            p.leave()
+    else:
+        print(USAGE)
+        sys.exit(cmd not in ("help", "-h", "--help"))
+
+
+if __name__ == "__main__":
+    main()
