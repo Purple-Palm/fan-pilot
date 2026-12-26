@@ -394,7 +394,7 @@ def talking():
         ok &= not fan.send(cmd="set", mode="turbo")["ok"] and not fan.send(cmd="fly")["ok"]
         ok &= fan.send(cmd="ask", who="overdrive", rpm="60%", seconds=10)["ok"]
         ok &= fan.send(cmd="state")["state"]["asks"][0]["rpm"] == 3420
-        for b in (b"", b"\n", b"{", b"[1]\n", b"\xff\xfe\n", b"null\n", b"[" * 5000 + b"\n", b"x" * 20000, b'{"cmd": "ask"}\n', b'{"cmd":"ask","who":"a","rpm":"%","seconds":1}\n'):
+        for b in (b"", b"\n", b"{", b"[1]\n", b"\xff\xfe\n", b"null\n", b"[" * 5000 + b"\n", b"x" * 20000, b'{"cmd": "ask"}\n', b'{"cmd":"ask","who":"a","rpm":"%","seconds":1}\n', b'{"cmd":"set","\\ud800":1}\n'):
             try:
                 ok &= not json.loads(raw(b))["ok"]
             except (OSError, ValueError):
@@ -413,6 +413,19 @@ def talking():
         return (ok and not t.is_alive() and not os.path.exists(path) and fan.state() is None and c.hw.taken == 0) or real("    ", quick)
     finally:
         fan.RUN = old
+
+
+def set_back():
+    """the clock is set back an hour: the controller is still woken, and a wish does not last an hour longer"""
+    c = Case(dict(mode="manual", rpm=3000), naps=((60, 200),))
+    c.go(50)
+    c.p.ask("x", 5000, 20)
+    c.hw.t, c.hw.t0 = c.hw.t - 3600, c.hw.t0 - 3600
+    a = c.go(8)
+    b = c.go(20)
+    c.set(rpm=2000)  # while it sleeps
+    d = c.go(12)
+    return a[-1]["asks"] and a[-1]["target"] >= 5000 and not b[-1]["asks"] and c.p.wakes >= 1 and abs(d[-1]["rpm"] - 2000) < 300 or real("    ", a[-1]["asks"], b[-1]["asks"], c.p.wakes, d[-1]["rpm"])
 
 
 def failing():
@@ -536,7 +549,7 @@ def talks():
 
 
 TESTS = [scale, factory, presets, worst, at_once, gently, naps, deaf, lazy, nonsense, blind, asking, limits, anything, meddling,
-         saving, standing, heat, braking, records, talking, failing, strangers, everyone, watching, talks]
+         saving, standing, heat, braking, records, talking, set_back, failing, strangers, everyone, watching, talks]
 i, n = map(int, next((a for a in sys.argv[1:] if "/" in a), "0/1").split("/"))
 only = [a for a in sys.argv[1:] if "/" not in a]
 bad = 0

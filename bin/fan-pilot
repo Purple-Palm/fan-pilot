@@ -570,6 +570,20 @@ class Pilot:
         self.slow = min(6, self.slow + 1) if held else max(0, self.slow - 1)
         self.cap = round(now) if held and self.slow >= 3 else self.cap if self.slow >= 3 else 0
 
+    def clock(self, now):
+        """When the clock is set back everything remembered goes with it: otherwise nothing would happen until it is that late again."""
+        d = now - self.at
+        if d >= -1:
+            return
+        with self.lock:
+            for k in "since", "good_at", "moved", "sent", "shown", "woken", "still", "asleep", "said_deaf", "unsaved":
+                if getattr(self, k):
+                    setattr(self, k, getattr(self, k) + d)
+            self.asks = {who: (rpm, end + d) for who, (rpm, end) in self.asks.items()}
+            self.asked = {who: at + d for who, at in self.asked.items()}
+            if self.hot:
+                self.hot["t"] += d
+
     def alarm(self, now):
         hot = self.hw.hot
         if not self.steers and (self.temp is None or now - self.good_at > 5):
@@ -598,6 +612,7 @@ class Pilot:
         """One round. After a wish from the window only the decision is made again, so that it answers at once; the load of
         the processor needs its full second."""
         now = self.hw.now()
+        self.clock(now)
         dt = min(5.0, max(0.0, now - self.at))
         self.at = now
         self.feel(now, dt)
@@ -708,7 +723,8 @@ class Pilot:
                         if not part:
                             break
                         got += part
-                    c.sendall(json.dumps(self.answer(got.split(b"\n")[0]), ensure_ascii=False).encode() + b"\n")
+                    # half a letter in a name cannot be written: it must not cost all the others their connection
+                    c.sendall(json.dumps(self.answer(got.split(b"\n")[0]), ensure_ascii=False).encode(errors="replace") + b"\n")
 
         threading.Thread(target=listen, daemon=True).start()
 
