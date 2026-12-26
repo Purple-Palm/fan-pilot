@@ -452,7 +452,7 @@ def strangers():
             fp.Laptop()
             return False
         except SystemExit as e:
-            ok = "Roadrunner" in str(e) and "Ничего не отправлено" in str(e)
+            ok = "Roadrunner" in str(e) and "Команды кулеру не отправлены" in str(e)
         fp.dmi = lambda n: ""
         return ok and "модель неизвестна" in fp.stranger()
     finally:

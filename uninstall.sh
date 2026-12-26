@@ -18,20 +18,20 @@ main() { # read as a whole before it starts: it removes its own installed copy
     '') ;;
     --purge) purge=1 ;;
     *)
-        echo "uninstall.sh           удалить программу, журнал и настройки оставить"
-        echo "uninstall.sh --purge   удалить вместе с журналом и настройками"
+        echo "uninstall.sh           удалить программу, сохранить журнал и настройки"
+        echo "uninstall.sh --purge   удалить программу, журнал и настройки"
         [[ $1 == -h || $1 == --help ]]
         exit
         ;;
     esac
-    ((EUID)) || die "Запустите от своего пользователя, без sudo: пароль скрипт спросит сам."
+    ((EUID)) || die "Запустите от имени обычного пользователя, без sudo. Пароль будет запрошен при необходимости."
 
     # ── the fan first ──
     if [[ -x $TOOL ]]; then
-        sudo systemctl stop fan-pilot || die "Служба не остановилась, поэтому ничего не удалено."
+        sudo systemctl stop fan-pilot || die "Не удалось остановить службу, удаление отменено."
         sudo $TOOL reset >/dev/null || {
             sudo systemctl start fan-pilot || true
-            die "Не удалось вернуть кулер прошивке, поэтому ничего не удалено. Нужен модуль ядра acpi_call."
+            die "Не удалось передать управление прошивке, удаление отменено. Требуется модуль ядра acpi_call."
         }
     fi
     busctl --user call $APP /app $APP quit &>/dev/null || true # the icon and its window
@@ -61,9 +61,9 @@ main() { # read as a whole before it starts: it removes its own installed copy
         echo "Fan Pilot удалён вместе с журналом и настройками. Кулером управляет прошивка."
     else
         echo "Fan Pilot удалён. Кулером управляет прошивка."
-        echo "Журнал остался в /var/log/fan-pilot, настройки в /etc/fan-pilot.json и ~/.config/fan-pilot.json."
+        echo "Сохранены журнал (/var/log/fan-pilot) и настройки (/etc/fan-pilot.json, ~/.config/fan-pilot.json)."
     fi
-    echo "Пакеты остались, ими могут пользоваться другие программы: konsole python-pyqt6 qt6-svg libnotify acpi_call ttf-hack."
+    echo "Пакеты не удалены, их могут использовать другие программы: konsole python-pyqt6 qt6-svg libnotify acpi_call ttf-hack."
 }
 
 main "$@"

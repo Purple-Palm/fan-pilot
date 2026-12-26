@@ -156,7 +156,7 @@ class App(QObject):
         m.addSeparator()
         self.a_show = m.addAction("Открыть окно")
         self.a_show.triggered.connect(self.present)
-        self.a_quit = m.addAction("Выйти")
+        self.a_quit = m.addAction("Выход")
         self.a_quit.triggered.connect(self.quit)
         self.icon.setContextMenu(m)
         self.icon.activated.connect(self.clicked)
@@ -280,7 +280,7 @@ class App(QObject):
     def set(self, mode):
         r = fan.send(cmd="set", mode=mode, who="трей")
         if not r.get("ok"):
-            say("Fan Pilot", "Режим не сменился: служба не отвечает.")
+            say("Режим не изменён", "Служба Fan Pilot не отвечает.")
         QTimer.singleShot(150, self.refresh)
 
     def refresh(self):
@@ -323,21 +323,26 @@ class App(QObject):
             (
                 "hot",
                 d["hot"],
-                f"Процессор перегрелся: {d['temp'] or 0:.0f} °C",
-                f"Кулер {num(d['rpm'])} об/мин. Не закрыта ли решётка вентиляции?",
+                f"Перегрев процессора: {d['temp'] or 0:.0f} °C",
+                "Проверьте, не закрыты ли вентиляционные отверстия.",
             ),
-            ("still", d["trouble"] == "still", "Кулер стоит", "Он должен крутиться, но не крутится."),
+            (
+                "still",
+                d["trouble"] == "still",
+                "Кулер не вращается",
+                "Проверьте, нет ли препятствия вращению.",
+            ),
             (
                 "blind",
                 d["trouble"] == "blind",
-                "Датчик температуры молчит",
-                "Кулером управляет прошивка, пока он не вернётся.",
+                "Нет данных о температуре",
+                "До восстановления датчика кулером управляет прошивка.",
             ),
             (
                 "deaf",
                 asleep > 60,
                 "Контроллер кулера не отвечает",
-                f"Уже {fan.lasted(asleep)} скорость не меняется. Программа продолжает его будить.",
+                "Связь восстанавливается автоматически, до этого скорость не меняется.",
             ),
         ):
             if on:

@@ -80,7 +80,7 @@ if "NEST" not in os.environ:  # outside: build the session and start this file i
         print("\n".join(re.findall(r"^(?:PASS|FAIL|Traceback|  File|\w+Error).*", t, re.M)))
         bad |= "the end" not in t or "FAIL" in t
         shutil.rmtree(d, ignore_errors=True)
-    print("не прошло" if bad else "всё прошло")
+    print("Проверки не пройдены" if bad else "Все проверки пройдены")
     sys.exit(bad)
 
 from PyQt6.QtCore import QCoreApplication, QObject, pyqtClassInfo, pyqtProperty, pyqtSignal, pyqtSlot
@@ -228,7 +228,7 @@ env = dict(
     FP_LOG=f"{N}/log",
     FP_CONF=f"{N}/conf.json",
     FP_SCREENS="/nonexistent",
-    FP_OVERDRIVE="/nonexistent",
+    FP_OTHERS="/nonexistent",
     PYTHONDONTWRITEBYTECODE="1",
 )
 service = subprocess.Popen([sys.executable, "-B", ROOT + "/tests/service.py", N], env=env)
@@ -361,11 +361,11 @@ else:
     spin(20, notes)
     check(
         "tells about the heat, without a sound",
-        "перегрелся" in notes() and "suppress-sound:true" in notes(),
+        "Перегрев процессора" in notes() and "suppress-sound:true" in notes(),
         (notes(), fan()),
     )
     spin(4)
-    check("... once", notes().count("перегрелся") == 1, notes())
+    check("... once", notes().count("Перегрев процессора") == 1, notes())
     n = notes()
     os.makedirs(HOME + "/.config", exist_ok=True)
     open(HOME + "/.config/fan-pilot.json", "w").write('{"animation": 1, "autostart": 0, "notify": 0}')

@@ -34,5 +34,5 @@ if "install" in sys.argv:
     JOBS.append(("installer", ["tests/test_install.sh"]))
 with ThreadPoolExecutor(os.cpu_count()) as pool:
     good = list(pool.map(lambda j: job(*j), JOBS))
-print("всё прошло" if all(good) else "не прошло")
+print("Все проверки пройдены" if all(good) else "Проверки не пройдены")
 sys.exit(not all(good))

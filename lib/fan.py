@@ -47,7 +47,12 @@ SPEED = dict(SCALE)
 TOP = SPEEDS[-1]
 
 MODES = dict(
-    auto="Авто", quiet="Тихо", cool="Прохладно", max="Максимум", manual="Вручную", curve="Своя кривая"
+    auto="Автоматический",
+    quiet="Тихий",
+    cool="Усиленный",
+    max="Максимальный",
+    manual="Ручной",
+    curve="По кривой",
 )
 # temperature of the processor, revolutions per minute; straight lines in between
 CURVES = dict(
@@ -125,7 +130,7 @@ def merge(old, new):
         else:
             ok = k in LIMITS and type(v) is int and LIMITS[k][1] <= v <= LIMITS[k][2]
         if not ok:
-            raise ValueError(f"не подходит: {k}")
+            raise ValueError(f"Недопустимое значение: {k}")
         s[k] = v
     return s
 
@@ -156,7 +161,7 @@ def send(**what):
                 got += part
         return json.loads(got)
     except (OSError, ValueError):
-        return dict(ok=False, error="служба fan-pilot не отвечает")
+        return dict(ok=False, error="Служба Fan Pilot не отвечает")
 
 
 def history():
@@ -216,36 +221,45 @@ def lasted(sec):
     return f"{m} мин" if m < 100 else f"{m // 60} ч {m % 60:02d} мин"
 
 
+# who has changed the mode, as the journal names it
+WHO = {"окно": "в окне программы", "трей": "через значок в трее", "команда": "командой"}
+
+
+def program(who):
+    """The name of a program that asks for a speed."""
+    return "Overdrive" if who == "overdrive" else str(who)
+
+
 def words(r):
     """An event in plain words: title, details."""
     w = r["what"]
-    who = f", {r['who']}" if r.get("who") else ""
     if w == "start":
-        return "Запуск", f"режим «{MODES.get(r.get('mode'), '?')}»"
+        return "Запуск", f"Служба запущена, режим «{MODES.get(r.get('mode'), '?')}»"
     if w == "stop":
-        return "Остановка", "кулером снова управляет прошивка"
+        return "Остановка", "Служба остановлена, управление передано прошивке"
     if w == "mode":
         m = r.get("mode")
-        more = f" {num(r['rpm'])} об/мин" if m == "manual" and "rpm" in r else ""
+        more = f", {num(r['rpm'])} об/мин" if m == "manual" and "rpm" in r else ""
+        who = f", выбран {WHO.get(r['who'], r['who'])}" if r.get("who") else ""
         return "Режим", f"«{MODES.get(m, '?')}»{more}{who}"
     if w == "hot":
-        return "Перегрев", f"процессор {r['temp']:.0f} °C, кулер {num(r['rpm'])} об/мин"
+        return "Перегрев", f"Процессор {r['temp']:.0f} °C, кулер {num(r['rpm'])} об/мин"
     if w == "cooled":
-        return "Остыл", f"жарко было {lasted(r['seconds'])}, самое большее {r['top']:.0f} °C"
+        return "Охлаждение", f"Перегрев устранён за {lasted(r['seconds'])}, максимум {r['top']:.0f} °C"
     if w == "ask":
-        return "Просьба", f"{r.get('who', '?')}: не медленнее {num(r['rpm'])} об/мин"
+        return "Запрос", f"{program(r.get('who', '?'))}: не ниже {num(r['rpm'])} об/мин"
     if w == "asleep":
-        return "Контроллер", f"не слушался {lasted(r['seconds'])}, разбужен"
+        return "Контроллер", f"Связь восстановлена, перерыв {lasted(r['seconds'])}"
     if w == "deaf":
-        return "Контроллер", f"не слушается уже {lasted(r['seconds'])}"
+        return "Контроллер", f"Не отвечает {lasted(r['seconds'])}, связь восстанавливается"
     if w == "still":
-        return "Кулер стоит", "должен крутиться, но не крутится"
+        return "Кулер", "Не вращается, хотя скорость задана"
     if w == "turns":
-        return "Кулер", "снова крутится"
+        return "Кулер", "Вращение возобновлено"
     if w == "blind":
-        return "Нет датчика", "температура не читается, кулером управляет прошивка"
+        return "Датчик", "Нет данных о температуре, управление передано прошивке"
     if w == "sees":
-        return "Датчик", "температура снова читается"
+        return "Датчик", "Данные о температуре снова поступают"
     if w == "error":
         return "Ошибка", str(r.get("text", ""))
     return str(w), str(r.get("text", ""))

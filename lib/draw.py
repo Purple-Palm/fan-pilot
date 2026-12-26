@@ -2,7 +2,7 @@
 Nothing here knows where the numbers come from.
 
 A cell is about twice as tall as wide, so '▀' with two colours gives two nearly square pixels: the big digits are made of them.
-The fan is made of quarters of a cell ('▘▝▖▗▌▞' ...): flat colours and sharp edges, no shades in between.
+The fan is made of quarters of a cell ('▘▝▖▗▌▞' ...) in two colours each, chosen from a finer picture: that keeps its edges smooth.
 """
 
 import math
@@ -120,18 +120,15 @@ class Canvas:
                 self.ch[j][i] = " "
                 self.bg[j][i] = col
 
-    def panel(self, x, y, w, h, col=PANEL):
-        """A filled rounded plate; its first and last rows are half a cell high."""
-        self.put(x, y, "▗" + "▄" * (w - 2) + "▖", col)
-        self.fill(x, y + 1, w, h - 2, col)
-        self.put(x, y + h - 1, "▝" + "▀" * (w - 2) + "▘", col)
-
-    def frame(self, x, y, w, h, col, bg=None):
-        self.put(x, y, "╭" + "─" * (w - 2) + "╮", col, bg)
-        self.put(x, y + h - 1, "╰" + "─" * (w - 2) + "╯", col, bg)
+    def window(self, x, y, w, h, title, edge, col=WHITE):
+        """A popup: a thin rounded frame with its name in the upper edge."""
+        self.fill(x, y, w, h, PANEL)
+        self.put(x, y, "╭" + "─" * (w - 2) + "╮", edge, PANEL)
         for j in range(1, h - 1):
-            self.put(x, y + j, "│", col, bg)
-            self.put(x + w - 1, y + j, "│", col, bg)
+            self.put(x, y + j, "│", edge, PANEL)
+            self.put(x + w - 1, y + j, "│", edge, PANEL)
+        self.put(x, y + h - 1, "╰" + "─" * (w - 2) + "╯", edge, PANEL)
+        self.put(x + 2, y, f" {title} ", col, PANEL, True)
 
     def badge(self, x, y, text, col, bg=None, k=0.24):
         """A pill; returns the column after it."""
@@ -140,6 +137,35 @@ class Canvas:
         self.put(x + 1, y, text, col, tint, True)
         self.put(x + 1 + len(text), y, "▌", tint)
         return x + len(text) + 2
+
+    def heading(self, x, y, w, text, note="", t=0):
+        """The title of a section: capitals, then a thin rule up to its right edge; a quiet note may end the rule."""
+        text = text.upper()
+        self.sweep(x, y, text, ARCH, t, 60)
+        end = x + w - (len(note) + 1 if note else 0)
+        self.put(x + len(text) + 1, y, "─" * (end - x - len(text) - 1), FAINT)
+        if note:
+            self.put(end + 1, y, note, MUTED)
+
+    def bar(self, x, y, w, part, color, track=TRACK):
+        """A bar that ends exact to an eighth of a cell; `color` is asked for the colour of a column."""
+        full = min(1, max(0, part)) * w
+        for i in range(w):
+            k = full - i
+            self.put(x + i, y, "█" if k >= 1 else " ▏▎▍▌▋▊▉"[int(k * 8)] if k > 0 else " ", color(i), track)
+
+    def line(self, x, y, w, part, col):
+        """The same as a thin line, for lists: full bars one below the other would run together."""
+        full = min(1, max(0, part)) * w
+        for i in range(w):
+            self.put(x + i, y, "━", lerp(TRACK, col, full - i))
+
+    def band(self, x, y, w, color, edge):
+        """The chosen line of a list: a bright edge, then colour that dissolves towards the right."""
+        for i in range(w):
+            k = min(1, (w - i) / 10) ** 1.5
+            self.put(x + i, y, " ", bg=lerp(BG, color(i), 0.15 + 0.85 * k))
+        self.put(x, y, "▌", edge)
 
     def hit(self, x, y, w, key, h=1):
         self.hits.append((x, y, w, h, key))
@@ -316,7 +342,7 @@ def bins(pts, x0, x1, n):
 
 
 def under(c, x, y, w, h, pts, col, lo, hi, x0, x1, k=0.30):
-    """A soft glow below a line: the closer to the line, the brighter."""
+    """A soft glow below a line: the closer to the line, the brighter. Free cells show two shades, one above the other."""
     if len(pts) < 2:
         return
     j = 0
@@ -328,106 +354,148 @@ def under(c, x, y, w, h, pts, col, lo, hi, x0, x1, k=0.30):
         if ay is None or by is None or q < ax or q > bx:
             continue
         v = ay + (by - ay) * (q - ax) / ((bx - ax) or 1)
-        r = (hi - v) / (hi - lo) * h
-        for yy in range(max(0, int(r)), h):
-            c.bg[y + yy][x + i] = lerp(
-                c.bg[y + yy][x + i],
-                col,
-                k * min(1, yy + 1 - r) * min(1, max(0, 1 - (yy - r) / (h - r + 0.5))) ** 1.6,
-            )
-
-
-def spark(c, x, y, w, vals, col, h=1):
-    """A tiny line chart without axes."""
-    v = [q for q in vals if q is not None]
-    if len(v) < 2:
-        return
-    lo, hi = min(v), max(v)
-    pad = max((hi - lo) * 0.1, abs(hi) * 0.002, 1e-6)
-    plot(c, x, y, w, h, [([(i, q) for i, q in enumerate(vals)], col)], lo - pad, hi + pad, 0, len(vals) - 1)
+        r = max(0, (hi - v) / (hi - lo) * h) * 2  # in halves of a row
+        n = h * 2
+        tint = [k * min(1, q + 1 - r) * max(0, 1 - max(0, q - r) / (n - r + 1)) ** 1.6 if q + 1 > r else 0 for q in range(n)]
+        X = x + i
+        for q in range(int(r) // 2, h):
+            Y = y + q
+            p, u = tint[q * 2], tint[q * 2 + 1]
+            if c.ch[Y][X] in " ▀":
+                above = c.fg[Y][X] if c.ch[Y][X] == "▀" else c.bg[Y][X]
+                c.ch[Y][X], c.fg[Y][X] = "▀", lerp(above, col, p)
+                c.bg[Y][X] = lerp(c.bg[Y][X], col, u)
+            else:
+                c.bg[Y][X] = lerp(c.bg[Y][X], col, (p + u) / 2)
 
 
 # ── the fan ──
 QUARTER = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█"  # by the quarters that are filled: 1 and 2 above, 4 and 8 below
 
 
+def quarters(q):
+    """Four brightnesses, two above and two below, as (sign, brightness of its ink, brightness behind it): a cell has only two
+    colours, so the pair that comes closest is taken."""
+    if max(q) - min(q) < 0.06:
+        return " ", 0, sum(q) / 4
+    best = None
+    for m in range(1, 8):  # the other masks are the same ones with ink and background swapped
+        ink = [v for k, v in enumerate(q) if m >> k & 1]
+        rest = [v for k, v in enumerate(q) if not m >> k & 1]
+        a, b = sum(ink) / len(ink), sum(rest) / len(rest)
+        off = sum((v - a) ** 2 for v in ink) + sum((v - b) ** 2 for v in rest)
+        if best is None or off < best[0] - 1e-9:
+            best = off, m, a, b
+    _, m, a, b = best
+    return (QUARTER[m], a, b) if a > b else (QUARTER[15 - m], b, a)
+
+
+HALF_TURN = {QUARTER[m]: QUARTER[(m & 1) << 3 | (m & 2) << 1 | (m & 4) >> 1 | m >> 3] for m in range(16)}
+
+
 class Fan:
     """The fan, `h` rows high and twice as many columns wide: blades, a hub, and a dial around them.
-    Every position of the blades is worked out once; a frame only copies one of them, so turning costs next to nothing.
+    A position of the blades is worked out when it is needed for the first time; after that a frame only copies it, so
+    turning costs next to nothing.
     """
 
-    BLADES = 9
-    STEPS = 24  # positions from one blade to the next
+    BLADES = 7  # as many as in the icon; an odd number, see blades()
+    STEPS = 30  # positions from one blade to the next
     GAP = 0.25  # the part of the circle at the bottom that the dial leaves open
+    FINE = 3  # every quarter of a cell is looked at in 3 x 3 places
+    SHADES = 20
+    # how bright a blade is, from its front edge to the back
+    TONE = [1 - 0.72 * ((i + 0.5) / 64) ** 0.75 for i in range(64)]
 
     def __init__(self, h):
         self.h, self.w = h, 2 * h
         R = float(h)  # lengths are in columns, a row is two of them
         self.rim = R - 1.95, R - 0.15
         self.tip = R - 2.9
-        self.hub = max(3.4, R * 0.27)
-        self.dial, self.core = {}, {}
-        spots = []
+        self.hub = max(3.6, R * 0.27)
+        self.dial, self.core, self.spots = [], [], []
+        self.turn = {}
+        self.ink = self.mid = self.lit = None, []  # what the colours were worked out for, and the result
+        n = self.FINE
         for y in range(h):
             for x in range(self.w):
-                q = []
+                ring, mid, blade = [0] * 4, [0] * 4, [[], [], [], []]
                 for k in range(4):
-                    dx = x + 0.25 + 0.5 * (k & 1) - R
-                    dy = 2 * (y + 0.25 + 0.5 * (k >> 1)) - R
-                    q.append((math.hypot(dx, dy), math.atan2(dx, -dy) / math.tau))  # turns, clockwise from the top
-                ring = sum(1 << k for k, (r, _) in enumerate(q) if self.rim[0] <= r <= self.rim[1])
-                if ring:
-                    a = math.atan2(x + 0.5 - R, R - 2 * (y + 0.5)) / math.tau
-                    p = ((a - 0.5) % 1 - self.GAP / 2) / (1 - self.GAP)  # 0 where the dial begins, 1 where it ends
-                    if -0.004 <= p <= 1.004:
-                        self.dial[x, y] = QUARTER[ring], min(1, max(0, p))
-                mid = sum(1 << k for k, (r, _) in enumerate(q) if r <= self.hub)
-                if mid:
-                    self.core[x, y] = QUARTER[mid]
-                if any(self.hub + 0.7 < r < self.tip for r, _ in q):
-                    spots.append((x, y, q))
-        self.turn = [self.blades(spots, s / self.STEPS) for s in range(self.STEPS)]
+                    for i in range(n * n):
+                        dx = x + 0.5 * (k & 1) + (i % n + 0.5) / n / 2 - R
+                        dy = 2 * (y + 0.5 * (k >> 1)) + (i // n + 0.5) / n - R
+                        r, a = math.hypot(dx, dy), math.atan2(dx, -dy) / math.tau  # turns, clockwise from the top
+                        if self.rim[0] <= r <= self.rim[1]:
+                            ring[k] += 0 <= self.along(a) <= 1
+                        elif r <= self.hub:
+                            mid[k] += 1
+                        elif self.hub + 0.55 < r < self.tip:
+                            u = (r - self.hub) / (self.tip - self.hub)
+                            blade[k].append((a * self.BLADES + 1.05 * u, len(self.TONE) / (0.86 - 0.36 * u)))
+                if any(ring):
+                    p = self.along(math.atan2(x + 0.5 - R, R - 2 * (y + 0.5)) / math.tau)
+                    self.dial.append((x, y, *quarters([v / n / n for v in ring]), min(1, max(0, p))))
+                if any(mid):
+                    self.core.append((x, y, *quarters([v / n / n for v in mid])))
+                if any(blade):
+                    self.spots.append((x, y, blade))
 
-    def blades(self, spots, shift):
-        """Claws: broad at the hub, pointed at the tip, with a bright front edge. (x, y, sign, front?, on the blade?)"""
+    def along(self, a):
+        """Where on the dial an angle is: 0 where it begins, 1 where it ends."""
+        return ((a - 0.5) % 1 - self.GAP / 2) / (1 - self.GAP)
+
+    def blades(self, step):
+        """[(x, y, sign, shade of its ink, shade behind it), ...]"""
+        half = self.turn.get((step + self.STEPS // 2) % self.STEPS)
+        if half:  # with an odd number of blades half a step further is the same picture upside down
+            return [(self.w - 1 - x, self.h - 1 - y, HALF_TURN[ch], a, b) for x, y, ch, a, b in half]
         out = []
-        n = self.BLADES
-        for x, y, q in spots:
-            body = edge = 0
-            for k, (r, a) in enumerate(q):
-                if not self.hub + 0.7 < r < self.tip:
-                    continue
-                u = (r - self.hub) / (self.tip - self.hub)
-                v = (shift - a * n - 1.05 * u) % 1  # 0 at the front edge, growing backwards
-                if v < 0.74 - 0.56 * u:
-                    if v * math.tau * r / n < 0.85:
-                        edge |= 1 << k
-                    else:
-                        body |= 1 << k
-            if edge and body and edge | body != 15:
-                edge, body = edge | body, 0  # three colours do not fit into one cell: the edge has to stay whole
-            if edge:
-                out.append((x, y, QUARTER[edge], True, bool(body)))
-            elif body:
-                out.append((x, y, QUARTER[body], False, False))
+        shift = step / self.STEPS
+        tone, n = self.TONE, len(self.TONE)
+        for x, y, blade in self.spots:
+            q = []
+            for places in blade:
+                light = 0.0
+                for a, narrow in places:
+                    i = int((shift - a) % 1 * narrow)  # 0 at the front edge, growing backwards
+                    if i < n:
+                        light += tone[i]
+                q.append(light / self.FINE**2)
+            if max(q) > 0.03:
+                ch, a, b = quarters(q)
+                out.append((x, y, ch, round(a * self.SHADES), round(b * self.SHADES)))
         return out
 
-    def draw(self, c, x, y, turn, blade, front, hub):
-        """turn: how far the fan has turned, in turns."""
-        for (i, j), ch in self.core.items():
-            c.put(x + i, y + j, ch, hub)
-        for i, j, ch, lead, on in self.turn[int(turn * self.BLADES * self.STEPS) % self.STEPS]:
-            c.put(x + i, y + j, ch, front if lead else blade, blade if on else None)
+    def draw(self, c, x, y, turn, col, hub, k=1):
+        """turn: how far the fan has turned, in turns; col: the colour of the blades; k: how much of it is there yet."""
+        if self.ink[0] != (col, k):
+            top, n = lerp(col, WHITE, 0.35), self.SHADES
+            self.ink = (col, k), [
+                lerp(BG, lerp(BG, col, i / n / 0.8) if i < n * 0.8 else lerp(col, top, (i / n - 0.8) / 0.2), k) for i in range(n + 1)
+            ]
+        ink = self.ink[1]
+        step = int(turn * self.BLADES * self.STEPS) % self.STEPS
+        if step not in self.turn:
+            self.turn[step] = self.blades(step)
+        for i, j, ch, a, b in self.turn[step]:
+            c.put(x + i, y + j, ch, ink[a], ink[b])
+        if self.mid[0] != hub:
+            self.mid = hub, [(i, j, ch, lerp(BG, hub, a), lerp(BG, hub, b)) for i, j, ch, a, b in self.core]
+        for i, j, ch, a, b in self.mid[1]:
+            c.put(x + i, y + j, ch, a, b)
 
-    def scale(self, c, x, y, part, color, track, mark=None, tone=WHITE):
-        """The dial: lit up to `part` (0..1); `color` is asked for the colour at a place; mark: a second value."""
-        for (i, j), (ch, p) in self.dial.items():
-            c.put(x + i, y + j, ch, color(p) if p <= part and part > 0 else track)
-        if mark is not None:
-            near = min(abs(p - mark) for _, p in self.dial.values()) + 0.006
-            for (i, j), (ch, p) in self.dial.items():
-                if abs(p - mark) <= near:
-                    c.put(x + i, y + j, ch, tone)
+    def scale(self, c, x, y, part, ramp, mark=None, k=1):
+        """The dial, lit up to `part` (0..1) in the colours of `ramp`; mark: a second value, in white."""
+        part = round(part * 400) / 400
+        if self.lit[0] != (part, ramp, mark, k):
+            near = -1 if mark is None else min(abs(q[5] - mark) for q in self.dial) + 0.006
+            out = []
+            for i, j, ch, a, b, p in self.dial:
+                col = WHITE if mark is not None and abs(p - mark) <= near else ramp(p * 0.5) if 0 < part >= p else TRACK
+                out.append((i, j, ch, lerp(BG, col, a * k), lerp(BG, col, b * k)))
+            self.lit = (part, ramp, mark, k), out
+        for i, j, ch, a, b in self.lit[1]:
+            c.put(x + i, y + j, ch, a, b)
 
 
 def heat(t):
@@ -441,57 +509,23 @@ def heat(t):
 HEAT = tuple(zip((35, 50, 62, 73, 84), pal("#00d2ff", "#00f5c4", "#3ddc84", "#ffc457", "#ff5c7a")))
 
 
-def stars(c, t, y0, y1, seed=7, n=70):
-    """A quiet sky in the empty places, two columns away from anything drawn."""
+def sky(c, t, y0, y1, ramp=ARCH, waves=True, k=1.0, seed=7, n=70):
+    """Quiet stars, and two thin waves along the bottom edge: only in places two columns away from anything drawn."""
+    spots = []
     for i in range(n):
         q = math.sin(i * 127.1 + seed) * 43758.5453
         r = math.sin(i * 311.7 + seed) * 24634.6345
         sx = q - math.floor(q)
         sy = r - math.floor(r)
         x = int(((sx - t * (0.0012 + i % 5 * 0.0009)) % 1) * c.w) % c.w
-        y = y0 + int(sy * (y1 - y0))
-        if not 0 <= y < c.h:
-            continue
-        ch = c.ch[y]
-        bg = c.bg[y]
-        if all(ch[k] == " " and bg[k] is BG for k in range(max(0, x - 2), min(c.w, x + 3))):
-            c.put(
-                x,
-                y,
-                "·" if i % 7 else "✦",
-                lerp(BG, ARCH(sx), (0.16 if i % 7 else 0.24) * (0.55 + 0.45 * math.sin(t * 1.3 + i))),
-            )
-
-
-def aurora(c, t, k=1.0, rows=8):
-    """A soft light that breathes along the bottom edge, behind everything else."""
-    for x in range(c.w):
-        top = (
-            rows
-            * 2
-            * (
-                0.30
-                + 0.42 * (0.5 + 0.5 * math.sin(x * 0.045 + t * 0.33))
-                + 0.28 * (0.5 + 0.5 * math.sin(x * 0.021 - t * 0.21 + 2))
-            )
-        )
-        col = ARCH(x / c.w * 0.8 + t * 0.02)
-        side = min(1, (x + 1) / 12, (c.w - x) / 12)
-        tint = [
-            (
-                lerp(BG, col, 0.24 * k * side * min(1, (j + 1) / 5) * (1 - (j + 0.5) / top) ** 1.4)
-                if j < top - 0.5
-                else BG
-            )
-            for j in range(rows * 2)
-        ]  # fades towards the edges too
-        for r in range(rows):
-            y = c.h - 1 - r
-            low, high = tint[r * 2], tint[r * 2 + 1]
-            if y < 0 or c.bg[y][x] is not BG or low is BG and high is BG:
-                continue
-            if c.ch[y][x] == " ":
-                c.ch[y][x] = "▀"
-                c.fg[y][x] = high
-                c.bd[y][x] = False
-            c.bg[y][x] = low
+        shine = (0.16 if i % 7 else 0.24) * (0.55 + 0.45 * math.sin(t * 1.3 + i))
+        spots.append((x, y0 + int(sy * (y1 - y0)), "·" if i % 7 else "✦", lerp(BG, ARCH(sx), shine * k)))
+    for j, (high, wide, pace) in enumerate(((1.3, 0.045, 0.28), (0.9, 0.07, -0.2)) if waves else ()):
+        for x in range(c.w):
+            v = math.sin(x * wide + t * pace + j * 2) * high + math.sin(x * wide * 0.37 - t * 0.15) * 0.6
+            at = c.h - 4.5 - j - v  # in rows; the sign says in which third of the row
+            col = ramp(int(x / c.w * 19) / 24 + t * 0.02 + j * 0.3)
+            spots.append((x, int(at), "▔─▁"[int(at % 1 * 3)], lerp(BG, col, (0.17 + 0.07 * math.sin(x * 0.05 + t * 0.5)) * k)))
+    free = lambda x, y: all(c.ch[y][i] == " " and c.bg[y][i] is BG for i in range(max(0, x - 2), min(c.w, x + 3)))
+    for x, y, ch, col in [s for s in spots if y0 <= s[1] < y1 and free(s[0], s[1])]:
+        c.put(x, y, ch, col)

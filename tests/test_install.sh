@@ -137,7 +137,7 @@ user sh -c 'mkdir -p .config/autostart .local/state .cache/fan-pilot/konsole
 files >"$t/f4"
 rm "$r/proc/acpi/call"
 mkdir "$r/proc/acpi/call"
-say "without the firmware nothing is removed" refuses "ничего не удалено" user /tmp/project/uninstall.sh
+say "without the firmware nothing is removed" refuses "удаление отменено" user /tmp/project/uninstall.sh
 files >"$t/f5"
 say "… really nothing" same f4 f5
 rmdir "$r/proc/acpi/call"

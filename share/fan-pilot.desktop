@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Fan Pilot
-Comment=Кулер, температура и нагрузка процессора
+Comment=Управление кулером, температура и нагрузка процессора
 Exec=fan-pilot-app
 Icon=fanpilot
 Terminal=false

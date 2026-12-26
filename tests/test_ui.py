@@ -10,7 +10,7 @@ if not part:
     sys.exit(max(q.wait() for q in [subprocess.Popen([sys.executable, "-B", __file__, n]) for n in "123"]))
 d = tempfile.mkdtemp(prefix="fp-ui-")
 bad = []
-for v in ("run", "home", "log"):
+for v in ("run", "home", "log", "palm-monitor"):
     os.mkdir(f"{d}/{v}")
 env = dict(
     os.environ,
@@ -20,7 +20,7 @@ env = dict(
     FP_RUN=d + "/run",
     FP_CONF=d + "/conf.json",
     FP_SCREENS=d + "/screen*",
-    FP_OVERDRIVE=d + "/overdrive.json",
+    FP_OTHERS=d,
     PYTHONDONTWRITEBYTECODE="1",
 )
 W, H = 135, 38
@@ -157,50 +157,50 @@ try:
     soon(lambda: state().get("temp"), 5) if q else None
     s = Screen()
     if part == ["1"]:
-        t = s.look(5, "Всё вместе")
+        t = s.look(5, "ИСТОРИЯ")
         t = s.look(2.5)
         check(
             "the first screen: speed, temperature, modes, who is in charge",
-            all(v in t for v in ("об/мин", "°C", "Авто", "Тихо", "Прохладно", "Максимум", "Вручную", "Кривая", "управляет прошивка", "Процессор", "Нагрузка")),
+            all(v in t for v in ("об/мин", "°C", "Автоматический", "Тихий", "Усиленный", "Максимальный", "Ручной", "По кривой", "управление: прошивка", "Процессор", "Нагрузка")),
             t,
         )
-        s.send("\x1b[C")
-        check("→ chooses the next mode", soon(lambda: state()["mode"] == "quiet"))
+        s.send("\x1b[B")
+        check("↓ chooses the next mode", soon(lambda: state()["mode"] == "quiet"))
         t = s.look(1.5)
-        check("… and the window says so", "управляет Fan Pilot" in t and "Тихо, пока процессор не нагреется" in t)
+        check("… and the window says so", "управление: Fan Pilot" in t and "▸ Тихий" in t and "Температура в норме" in t, t)
         s.send(" ")
         check("space: everything it has, at once", soon(lambda: state()["target"] == 5700, 1.5))
         t = s.look(1)
-        check("… with a way back", "Вернуть" in t and "Полный ход" in t)
+        check("… with a way back", "Вернуть прежний режим" in t and "▸ Максимальный" in t, t)
         s.send(" ")
         check("space again: the mode from before", soon(lambda: state()["mode"] == "quiet"))
-        x, y = s.find("Прохладно")
+        x, y = s.find("Усиленный")
         s.click(x + 1, y)
         check("a click on a mode", soon(lambda: state()["mode"] == "cool"))
         s.look(0.6)
-        x, y = s.find("стоп")
-        x1, _ = s.find("5\u202f700")
-        s.drag((x + 20, y - 1), (x + 34, y - 1))
+        x, _ = s.find("РЕЖИМ РАБОТЫ")
+        _, y = s.find("5\u202f700")  # the end of the scale, one row below the slider
+        s.drag((x + 24, y - 1), (x + 42, y - 1))
         check("dragging the slider takes over by hand", soon(lambda: state()["mode"] == "manual" and 2000 <= state()["target"] <= 3500), state())
         v = state()["target"]
         s.look(0.5)
-        s.send("\x1b[A")
-        check("↑ a little faster", soon(lambda: v < state()["target"] <= v + 200), state().get("target"))
-        s.send("\x1b[B\x1b[B")
-        check("↓ slower again", soon(lambda: state()["target"] < v))
+        s.send("\x1b[C")
+        check("→ a little faster", soon(lambda: v < state()["target"] <= v + 200), state().get("target"))
+        s.send("\x1b[D\x1b[D")
+        check("← slower again", soon(lambda: state()["target"] < v))
         s.click(x + 1, y - 1)
         check("the left end stops the fan", soon(lambda: state()["target"] == 0 and state()["rpm"] == 0, 6), state())
         hw(temp=82, load=100)
-        t = s.look(9, "нельзя")
-        check("hot: the protection overrules, and says why", state()["target"] >= 4400 and "медленнее" in t and "нельзя" in t, state())
+        t = s.look(9, "Защита от перегрева")
+        check("hot: the protection overrules, and says why", state()["target"] >= 4400 and "Защита от перегрева: от" in t, state())
         hw()
-        s.p.send(f"\x1b[<35;20;15M")
+        s.p.send("\x1b[<35;20;15M")
         t = s.look(1)
-        check("the mouse on the fan explains it", "крутится в 400 раз медленнее" in t)
+        check("the mouse on the fan explains it", "замедлено в 400 раз" in t)
         x, y = s.find("сейчас   ")  # below the newest part of the chart
         s.send(f"\x1b[<35;{x + 2};{y - 4}M")
         t = s.look(1)
-        check("the mouse on the chart shows the values", "нагрузка" in t and re.search(r"\d\d:\d\d:\d\d", t))
+        check("the mouse on the chart shows the values", "задано" in t and re.search(r"\d\d:\d\d:\d\d", t))
         s.send("й")
         s.p.expect(pexpect.EOF)
         s.p.close()
@@ -210,14 +210,21 @@ try:
         s.look(3)
         s.send("2")
         t = s.look(6, "python")
-        check("the processor: cores, graphics, who keeps it busy", all(v in t for v in ("Ядро 1", "Ядро 4", "ГГц", "Видеочип", "Кто нагружает", " %")), t)
-        with open(d + "/overdrive.json", "w") as f:
-            json.dump(dict(t=time.time() + 3, profile="Турбо", watts=24.5, volt=[1.31, 1.29], throttle="температура"), f)
-        t = s.look(2, "Overdrive")
-        check("… and what Overdrive does", "Турбо" in t and "24,5 Вт" in t and "1,31 В" in t and "температура" in t, t)
+        check("the processor: cores, graphics, who keeps it busy", all(v in t for v in ("Ядро 1", "Ядро 4", "ГГц", "ГРАФИКА", "ПРОЦЕССЫ", " %")), t)
+        def other(**k):
+            with open(d + "/palm-monitor/new", "w") as f:
+                json.dump(dict(t=time.time() + 3, volt=[1.31, 1.29], held="beast", throttle="power", **k), f)
+            os.replace(d + "/palm-monitor/new", d + "/palm-monitor/state.json")
+
+        other()
+        t = s.look(2, "Palm Monitor")
+        check("… and what Palm Monitor does", all(v in t for v in ("Производительный", "1,31 В", "Заводской лимит мощности")), t)
+        other(title="Другой профиль", note="Другая причина")
+        t = s.look(2, "Другой профиль")
+        check("… in its own words, if it has some", "Другая причина" in t and "Производительный" not in t, t)
         s.send("3")
         t = s.look(1.5)
-        check("the curve", "Включить" in t and "Точка 1 из 5" in t and "сейчас" in t, t)
+        check("the curve", "Включить" in t and "ТОЧКА 1 ИЗ 5" in t and "сейчас" in t, t)
         x, y = s.find("Включить")
         s.click(x + 1, y)
         check("it is switched on with a click", soon(lambda: state()["mode"] == "curve"))
@@ -240,22 +247,22 @@ try:
         s.look(0.8)
         p = state()["settings"]["curve"]
         check("speeds never fall along the curve", all(a[1] <= b[1] and a[0] < b[0] for a, b in zip(p, p[1:])) and p[0][1] == 0, p)
-        x, y = s.find("Тихо")
+        x, y = s.find("Тихий")
         s.click(x + 1, y)
         check("a ready curve as a beginning", soon(lambda: state()["settings"]["curve"][0] == [45, 1200]))
         s.look(0.6)
-        spots = [(i + 1, j + 1) for j, r in enumerate(s.cells) for i, c in enumerate(r) if c == "█" and i > 8]
+        spots = [(i + 1, j + 1) for j, r in enumerate(s.cells[7:-3], 7) for i, c in enumerate(r) if c == "●"]
         a = spots[-1]  # the lowest point is the first of the curve
         s.drag(a, (a[0] + 4, a[1] - 5))
         check("a point follows the mouse", soon(lambda: state()["settings"]["curve"][0][1] >= 2000), state().get("settings"))
         s.look(0.6)
         n = len(state()["settings"]["curve"])
-        spots = [(i + 1, j + 1) for j, r in enumerate(s.cells) for i, c in enumerate(r) if c == "█" and i > 8]
+        spots = [(i + 1, j + 1) for j, r in enumerate(s.cells[7:-3], 7) for i, c in enumerate(r) if c == "●"]
         s.click(*spots[-1], b=2)
         check("the right button takes a point away", soon(lambda: len(state()["settings"]["curve"]) == n - 1), (n, state().get("settings")))
         s.send("4")
         t = s.look(1)
-        check("settings", all(v in t for v in ("Защита от перегрева с", "75 °C", "Уведомления", "Анимация")), t)
+        check("settings", all(v in t for v in ("Порог защиты от перегрева", "75 °C", "Уведомления", "Анимация", "ВКЛ")), t)
         s.send("\x1b[B" + "\x1b[C" * 9)
         check("the protection has its limit", soon(lambda: state()["settings"]["guard"] == 80), state().get("settings"))
         s.send("\x1b[B\x1b[C")
@@ -267,7 +274,7 @@ try:
         check("icon after login: off and on again", off and soon(lambda: prefs()["autostart"] == 1 and os.path.exists(auto)))
         s.send("5")
         t = s.look(1.5)
-        check("the journal", "Запуск" in t and "«Своя кривая», окно" in t, t)
+        check("the journal", "Запуск" in t and "«По кривой», выбран в окне программы" in t, t)
         with open(d + "/log/log.jsonl", "a") as f:
             f.write('{"at": "x", "what": null}\nnonsense\n')
         t = s.look(3)
@@ -277,20 +284,20 @@ try:
         s.p.setwinsize(20, 60)
         s.size(60, 20)
         t = s.look(1.2)
-        check("a small window says so", "побольше" in t)
+        check("a small window says so", "Увеличьте размер окна" in t)
         s.p.close(force=True)
     else:
         t = s.look(4, "не запущена")
-        check("without the service it says so", "Служба не запущена" in t and "управляет прошивка" in t, t)
+        check("without the service it says so", "Служба не запущена" in t and "управляет прошивка" in t and "Запустить службу" in t, t)
         q = service()
-        t = s.look(6, "Всё вместе")
-        check("… and notices when it comes", "управляет прошивка" in t and "На полную" in t, t)
+        t = s.look(6, "ИСТОРИЯ")
+        check("… and notices when it comes", "управление: прошивка" in t and "▲ Включить максимум" in t and "Служба активна" in t, t)
         hw(nap=1)
         s.look(1)
         s.send(" ")
-        t = s.look(8, "Бужу")
-        slept = "Бужу" in t
-        check("a sleeping controller is woken", soon(lambda: state()["rpm"] > 5000 and state()["wakes"] == 1, 9), state())
+        t = s.look(8, "Контроллер не отвечает")
+        check("a sleeping controller is noticed", "Контроллер не отвечает" in t, t)
+        check("… and woken", soon(lambda: state()["rpm"] > 5000 and state()["wakes"] == 1, 9), state())
         hw(nap=1, wakes=False)
         s.send(" ")
         with open(d + "/run/fan-pilot-visible", "w") as f:
@@ -313,9 +320,9 @@ try:
         check("nothing is drawn while the screen is off", n == 0 and s.raw > 0, n)
         q.send_signal(signal.SIGTERM)
         q.wait(5)
-        t = s.look(8, "служба стоит")
+        t = s.look(8, "○ Служба не запущена")
         t = s.look(0.6)
-        check("the service has gone: it says so, without old numbers", "Служба не запущена" in t and "служба стоит" in t and "об/мин" not in t, t)
+        check("the service has gone: it says so, without old numbers", "○ Служба не запущена" in t and "об/мин" not in t, t)
         check("… and has tidied up", not os.path.exists(d + "/run/state.json") and not os.path.exists(d + "/run/control"))
         s.send("\x1b[C 3")
         t = s.look(1.5)

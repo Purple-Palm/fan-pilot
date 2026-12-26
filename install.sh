@@ -16,8 +16,8 @@ die() {
 }
 put() { sudo install -Dm644 "$@"; }
 
-((EUID)) || die "Запустите от своего пользователя, без sudo: пароль установщик спросит сам."
-command -v pacman >/dev/null || die "Пока поддерживается только Arch Linux."
+((EUID)) || die "Запустите установщик от имени обычного пользователя, без sudo. Пароль будет запрошен при необходимости."
+command -v pacman >/dev/null || die "Поддерживается только Arch Linux."
 
 # ── is it a laptop whose fan commands are known? ──
 command -v python3 >/dev/null || sudo pacman -S --needed --noconfirm python
@@ -35,15 +35,15 @@ fi
 mapfile -t missing < <(pacman -T "${packages[@]}")
 if ((${#missing[@]})); then
     sudo pacman -S --needed --noconfirm "${missing[@]}" ||
-        die "Пакеты не поставились. Обновите систему (sudo pacman -Syu) и запустите установщик ещё раз."
+        die "Не удалось установить пакеты. Обновите систему (sudo pacman -Syu) и запустите установщик повторно."
 fi
-python3 -B lib/ui.py --self-test 0/9 >/dev/null || die "Проверка программы не прошла, поэтому ничего не установлено."
+python3 -B lib/ui.py --self-test 0/9 >/dev/null || die "Проверка программы не пройдена, установка отменена."
 
 # ── kernel modules: ec_sys reads the controller and wakes it, acpi_call talks to the firmware ──
 put share/modules.conf /etc/modules-load.d/fan-pilot.conf
 put share/modprobe.conf /etc/modprobe.d/fan-pilot.conf
 sudo modprobe -a ec_sys acpi_call ||
-    die "Не загрузились модули ядра ec_sys и acpi_call. Если ядро недавно обновлялось, перезагрузитесь и повторите."
+    die "Не удалось загрузить модули ядра ec_sys и acpi_call. Если ядро недавно обновлялось, перезагрузите компьютер и повторите установку."
 if [[ $(cat $SWITCH 2>/dev/null) == N ]]; then
     # ec_sys is loaded without the right to write, so it has to be loaded again. Battery Workout reads through it: step
     # in right after one of its readings.
@@ -57,7 +57,7 @@ if [[ $(cat $SWITCH 2>/dev/null) == N ]]; then
         sleep .1
     fi
     sudo sh -c 'rmmod ec_sys && modprobe ec_sys' ||
-        echo "Модуль ec_sys сейчас занят. Будить контроллер кулера программа сможет после перезагрузки."
+        echo "Модуль ec_sys занят другой программой. Восстановление связи с контроллером заработает после перезагрузки."
 fi
 
 # ── the program ──
@@ -67,7 +67,7 @@ sudo install -Dm755 -t $LIB uninstall.sh
 put -t /etc/systemd/system share/systemd/fan-pilot.service
 sudo systemctl daemon-reload
 sudo systemctl enable -q fan-pilot
-sudo systemctl restart fan-pilot || die "Служба не запустилась, подробности: journalctl -u fan-pilot"
+sudo systemctl restart fan-pilot || die "Не удалось запустить службу. Подробности: journalctl -u fan-pilot"
 
 # ── the window: menu entry, icon, colours, title ──
 put -t $SHARE/applications share/fan-pilot.desktop
@@ -100,4 +100,4 @@ for _ in {1..20}; do
     sleep .2
 done
 fan-pilot status
-echo "Готово: Fan Pilot в меню программ. Удалить: $LIB/uninstall.sh"
+echo "Fan Pilot установлен и доступен в меню программ. Удаление: $LIB/uninstall.sh"

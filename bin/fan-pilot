@@ -72,10 +72,10 @@ def stranger():
         return None
     name = " ".join(filter(None, (dmi("product_name"), dmi("board_name") and f"(плата {dmi('board_name')})")))
     return (
-        f"Этот ноутбук пока не поддерживается: {name or 'модель неизвестна'}. "
-        "Команды кулера проверены только на "
+        f"Ноутбук не поддерживается: {name or 'модель неизвестна'}. "
+        "Управление кулером проверено только на "
         + ", ".join(f"{model} (плата {board})" for (_, board), model in LAPTOPS.items())
-        + ". Ничего не отправлено"
+        + ". Команды кулеру не отправлены."
     )
 
 
@@ -149,7 +149,7 @@ class Laptop:
             with open(CALL) as f:
                 r = f.read()
         if "Error" in r:
-            raise RuntimeError("прошивка ответила: " + r.strip("\0\n "))
+            raise RuntimeError("Ответ прошивки: " + r.strip("\0\n "))
 
     def fan(self, v):
         self.call(v << 16 | 0x123)
@@ -285,11 +285,11 @@ class Pilot:
     def ask(self, who, rpm, seconds):
         """Another program needs the fan not slower than this for a while."""
         if not isinstance(who, str) or not 1 <= len(who) <= 40 or not who.isprintable():
-            raise ValueError("не подходит: who")
+            raise ValueError("Недопустимое значение: who")
         if type(rpm) not in (int, float) or not 0 <= rpm <= 10000:
-            raise ValueError("не подходит: rpm")
+            raise ValueError("Недопустимое значение: rpm")
         if type(seconds) not in (int, float) or not 0 <= seconds <= 60:
-            raise ValueError("не подходит: seconds")
+            raise ValueError("Недопустимое значение: seconds")
         with self.lock:
             now = self.hw.now()
             old = self.asks.get(who)
@@ -297,7 +297,7 @@ class Pilot:
                 self.asks.pop(who, None)
                 return
             if who not in self.asks and len(self.asks) >= 16:
-                raise ValueError("слишком много просьб")
+                raise ValueError("Слишком много запросов")
             rpm = min(TOP, round(rpm))
             fresh = not old or old[1] < now
             self.asks[who] = (rpm, now + max(1, seconds))
@@ -325,7 +325,7 @@ class Pilot:
         try:
             d = json.loads(line)
             if not isinstance(d, dict):
-                raise ValueError("нужен объект JSON")
+                raise ValueError("Требуется объект JSON")
             cmd = d.pop("cmd", None)
             if cmd == "ask":
                 self.ask(d.get("who"), self.speed(d.get("rpm")), d.get("seconds", 10))
@@ -333,10 +333,10 @@ class Pilot:
                 who = d.pop("who", "")
                 self.change(d, who if isinstance(who, str) and len(who) <= 40 and who.isprintable() else "")
             elif cmd != "state":
-                raise ValueError("неизвестная команда")
+                raise ValueError("Неизвестная команда")
         except (ValueError, TypeError, RecursionError) as e:
-            text = "не разобрал" if isinstance(e, (json.JSONDecodeError, UnicodeDecodeError)) else str(e)
-            return dict(ok=False, error=text or "не разобрал")
+            text = "Запрос не распознан" if isinstance(e, (json.JSONDecodeError, UnicodeDecodeError)) else str(e)
+            return dict(ok=False, error=text or "Запрос не распознан")
         if cmd == "state":
             return dict(ok=True, state=self.picture())
         self.poke.set()
@@ -645,7 +645,7 @@ class Pilot:
 
     def brief(self):
         t = "…" if self.temp is None else f"{self.temp:.0f} °C"
-        return f"{MODES[self.set_up['mode']]}: процессор {t}, кулер {self.rpm} об/мин"
+        return f"Режим «{MODES[self.set_up['mode']]}», процессор {t}, кулер {self.rpm} об/мин"
 
 
 def notify(msg):
@@ -667,49 +667,52 @@ def modules():
 def say(d):
     """status, in words"""
     if not d:
-        print("Служба не запущена, кулером управляет прошивка. Запустить: sudo systemctl start fan-pilot")
+        print("Служба не запущена, кулером управляет прошивка. Запуск: sudo systemctl start fan-pilot")
         return
-    m = d["mode"]
-    goal = "решает прошивка" if d["target"] is None else f"цель {num(d['target'])}"
-    print(
-        f"Режим «{MODES[m]}». Кулер {num(d['rpm'])} об/мин, {goal}. Процессор"
-        f" {'…' if d['temp'] is None else f'{d['temp']:.0f} °C'}, нагрузка {d['load']} %"
-    )
+    temp = "нет данных" if d["temp"] is None else f"{d['temp']:.0f} °C"
+    goal = "управляет прошивка" if d["target"] is None else f"задано {num(d['target'])}"
+    lines = [
+        ("Режим", MODES[d["mode"]]),
+        ("Кулер", f"{num(d['rpm'])} об/мин, {goal}"),
+        ("Процессор", f"{temp}, нагрузка {d['load']} %"),
+    ]
     for a in d["asks"]:
-        print(f"{a['who']} просит не медленнее {num(a['rpm'])} об/мин ещё {a['left']:.0f} с")
+        lines.append(("Запрос", f"{fan.program(a['who'])}: не ниже {num(a['rpm'])} об/мин, ещё {a['left']:.0f} с"))
     if d["asleep"] is not None:
-        print(f"Контроллер не слушается уже {fan.lasted(d['asleep'])}, бужу его")
+        lines.append(("Контроллер", f"не отвечает {fan.lasted(d['asleep'])}, связь восстанавливается"))
     if d["trouble"]:
-        print(". ".join(filter(None, fan.words(dict(what=d["trouble"])))))
+        lines.append(fan.words(dict(what=d["trouble"])))
+    for name, text in lines:
+        print(f"{name:<12}{text}")
 
 
-USAGE = """fan-pilot КОМАНДА
-  status                что сейчас (то же самое без команды)
-  auto                  кулером управляет прошивка, как с завода
-  quiet | cool | max    тихо, прохладно, на полную
-  manual 3000           постоянная скорость, об/мин
-  curve                 своя кривая: скорость по температуре
+USAGE = """Использование: fan-pilot КОМАНДА
+  status                текущее состояние (также без команды)
+  auto                  автоматический режим: кулером управляет прошивка
+  quiet | cool | max    тихий, усиленный, максимальный режим
+  manual 3000           ручной режим: постоянная скорость, об/мин
+  curve                 режим «По кривой»: скорость по температуре
   curve 40:1500 60:2600 80:5700
-                        задать её точки: °C:об/мин
-  ask ИМЯ 3500 10       просьба программы: 10 секунд не медленнее 3500 об/мин (можно 60%); 0 снимает
-  settings              настройки
-  set имя=число ...     изменить: rpm, pace, guard, keep
-  log                   журнал словами
-  check                 подходит ли этот ноутбук
-Служба: sudo systemctl start | stop fan-pilot. Пока она стоит, кулером управляет прошивка."""
+                        задать точки кривой, °C:об/мин
+  ask ИМЯ 3500 10       запрос программы: 10 секунд не ниже 3500 об/мин (можно 60%); 0 отменяет запрос
+  settings              настройки в формате JSON
+  set имя=число ...     изменить настройки: rpm, pace, guard, keep
+  log                   журнал событий
+  check                 проверить, поддерживается ли ноутбук
+Служба: sudo systemctl start | stop fan-pilot. Если она остановлена, кулером управляет прошивка."""
 
 
 def wish(**what):
     r = fan.send(**what)
     if not r.get("ok"):
-        sys.exit(f"Не получилось: {r.get('error', 'нет ответа')}")
+        sys.exit(f"Команда не выполнена. {r.get('error', 'Нет ответа')}.")
     return r
 
 
 def main():
     a = sys.argv[1:] or ["status"]
     cmd, rest = a[0], a[1:]
-    whole = lambda v: int(v) if v.isascii() and v.isdigit() else sys.exit(f"Не подходит: {v}")
+    whole = lambda v: int(v) if v.isascii() and v.isdigit() else sys.exit(f"Недопустимое значение: {v}")
     if cmd == "status":
         say(fan.state())
     elif cmd in ("auto", "quiet", "cool", "max") and not rest:
@@ -722,9 +725,9 @@ def main():
         try:
             points = [[int(v) for v in p.split(":")] for p in rest]
         except ValueError:
-            sys.exit("Точки кривой пишутся так: 40:1500 60:2600 80:5700")
+            sys.exit("Формат точек кривой: 40:1500 60:2600 80:5700")
         r = wish(cmd="set", mode=cmd, who="команда", **(dict(curve=points) if rest else {}))
-        print(f"Режим «{MODES[cmd]}»: " + ", ".join(f"{t} °C {num(v)}" for t, v in r["settings"]["curve"]))
+        print(f"Режим «{MODES[cmd]}», об/мин: " + ", ".join(f"{num(v)} при {t} °C" for t, v in r["settings"]["curve"]))
     elif cmd == "ask" and len(rest) in (2, 3):
         rpm = rest[1] if rest[1].endswith("%") else whole(rest[1])
         wish(cmd="ask", who=rest[0], rpm=rpm, seconds=whole(rest[2]) if len(rest) > 2 else 10)
@@ -745,14 +748,14 @@ def main():
             print(stranger(), file=sys.stderr)
             sys.exit(cmd != "reset")  # nothing to put right on a laptop that has never got a command
         if cmd == "check":
-            print("Ноутбук подходит")
+            print("Ноутбук поддерживается")
             return
         if os.geteuid():
             os.execvp("sudo", ["sudo", "-n", os.path.realpath(__file__), *a])
         modules()
         if cmd == "reset":
             Laptop().auto()
-            print("Кулером управляет прошивка")
+            print("Управление передано прошивке")
             return
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         p = Pilot(Laptop())
