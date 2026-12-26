@@ -28,7 +28,7 @@ mount -t tmpfs tmpfs "$r/run"
 chmod 1777 "$r/tmp"
 install -d -o "$FP_USER" "$r/run/user/$uid" "$r/tmp/home"
 mkdir "$r/run/lock"
-cp -r "$project" "$r/tmp/project"
+cp -R "$project" "$r/tmp/project"
 chown -R "$FP_USER": "$r/tmp/project"
 
 # ── the laptop: files with the same names ──
