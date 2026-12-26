@@ -5,13 +5,16 @@ python3 tests/run.py            everything but the installer
 python3 tests/run.py install    the installer and the uninstaller too, in a copy of the system in memory (asks sudo)
 """
 
-import os, re, subprocess, sys, time
+import os, re, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PY = [sys.executable, "-B"]
-JOBS = [("window, icon: half " + n, PY + ["tests/test_tray.py", n]) for n in "12"]
-JOBS += [("terminal: part " + n, PY + ["tests/test_ui.py", n]) for n in "123"]
+JOBS = [("window: part " + n, PY + ["tests/test_ui.py", n]) for n in "1234"]
+if shutil.which("kwin_wayland"):  # these need KDE Plasma, for a session of their own that nobody sees
+    JOBS += [("icon: part " + n, PY + ["tests/test_tray.py", n]) for n in "1234"]
+else:
+    print("KDE Plasma is not installed: without the tests of the icon")
 JOBS += [(f"engine: share {i + 1} of 4", PY + ["tests/test_pilot.py", f"{i}/4"]) for i in range(4)]
 JOBS += [(f"every screen: share {i + 1} of 3", PY + ["lib/ui.py", "--self-test", f"{i}/3"]) for i in range(3)]
 

@@ -40,10 +40,10 @@ main() { # read as a whole before it starts: it removes its own installed copy
     sudo systemctl disable -q fan-pilot 2>/dev/null || true
     sudo rm -f $TOOL $TOOL-app /etc/systemd/system/fan-pilot.service \
         /etc/modules-load.d/fan-pilot.conf /etc/modprobe.d/fan-pilot.conf \
-        $SHARE/applications/fan-pilot.desktop $SHARE/color-schemes/FanPilot.colors \
-        $SHARE/konsole/FanPilot.profile $SHARE/konsole/FanPilot.colorscheme \
+        $SHARE/applications/fan-pilot.desktop \
         $SHARE/icons/hicolor/scalable/apps/fanpilot.svg $SHARE/icons/hicolor/256x256/apps/fanpilot.png \
-        $SHARE/locale/en@fanpilot/LC_MESSAGES/konsole.mo
+        $SHARE/color-schemes/FanPilot.colors $SHARE/konsole/FanPilot.{profile,colorscheme} \
+        $SHARE/locale/en@fanpilot/LC_MESSAGES/konsole.mo # the last four are of earlier versions
     sudo rm -rf /usr/local/lib/fan-pilot /run/fan-pilot
     sudo systemctl daemon-reload
     sudo systemctl reset-failed fan-pilot 2>/dev/null || true
@@ -63,7 +63,7 @@ main() { # read as a whole before it starts: it removes its own installed copy
         echo "Fan Pilot удалён. Кулером управляет прошивка."
         echo "Сохранены журнал (/var/log/fan-pilot) и настройки (/etc/fan-pilot.json, ~/.config/fan-pilot.json)."
     fi
-    echo "Пакеты не удалены, их могут использовать другие программы: konsole python-pyqt6 qt6-svg libnotify acpi_call ttf-hack."
+    echo "Пакеты не удалены, их могут использовать другие программы: python-pyqt6 qt6-svg ttf-hack acpi_call."
 }
 
 main "$@"

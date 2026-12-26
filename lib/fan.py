@@ -2,7 +2,7 @@
 the settings with their limits, and how to talk to the service.
 """
 
-import json, os, socket, time
+import json, os, re, socket, time
 
 RUN = os.environ.get("FP_RUN", "/run/fan-pilot")
 LOG = os.environ.get("FP_LOG", "/var/log/fan-pilot")
@@ -185,6 +185,9 @@ def history():
     return out
 
 
+WHEN = re.compile(r"\d{4}-(0[1-9]|1[0-2])-\d\d \d\d:\d\d")
+
+
 def events():
     """What has happened, oldest first."""
     out = []
@@ -194,10 +197,10 @@ def events():
                 for line in f:
                     try:
                         r = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(r, dict) and "at" in r and "what" in r:
-                        out.append(r)
+                        if WHEN.match(r["at"]) and words(r):  # what cannot be told is no record
+                            out.append(r)
+                    except (ValueError, KeyError, TypeError):
+                        pass
         except OSError:
             pass
     return out
@@ -221,6 +224,13 @@ def lasted(sec):
     return f"{m} мин" if m < 100 else f"{m // 60} ч {m % 60:02d} мин"
 
 
+def first(fans):
+    """The fan the charts and the icon speak of: the one of the processor, otherwise the fastest."""
+    turning = [f for f in fans if f["rpm"]]
+    mine = [f for f in turning if f["id"] == "own" or "cpu" in f["label"].lower() or "proc" in f["label"].lower()]
+    return mine[0] if mine else max(turning, key=lambda f: f["rpm"], default=None)
+
+
 # who has changed the mode, as the journal names it
 WHO = {"окно": "в окне программы", "трей": "через значок в трее", "команда": "командой"}
 
@@ -234,16 +244,19 @@ def words(r):
     """An event in plain words: title, details."""
     w = r["what"]
     if w == "start":
+        if r.get("mode") is None:
+            return "Запуск", "Служба запущена, доступно только наблюдение"
         return "Запуск", f"Служба запущена, режим «{MODES.get(r.get('mode'), '?')}»"
     if w == "stop":
-        return "Остановка", "Служба остановлена, управление передано прошивке"
+        return "Остановка", "Служба остановлена" + (", управление передано прошивке" if r.get("steers", True) else "")
     if w == "mode":
         m = r.get("mode")
         more = f", {num(r['rpm'])} об/мин" if m == "manual" and "rpm" in r else ""
         who = f", выбран {WHO.get(r['who'], r['who'])}" if r.get("who") else ""
         return "Режим", f"«{MODES.get(m, '?')}»{more}{who}"
     if w == "hot":
-        return "Перегрев", f"Процессор {r['temp']:.0f} °C, кулер {num(r['rpm'])} об/мин"
+        speed = "" if r["rpm"] is None else f", кулер {num(r['rpm'])} об/мин"
+        return "Перегрев", f"Процессор {r['temp']:.0f} °C{speed}"
     if w == "cooled":
         return "Охлаждение", f"Перегрев устранён за {lasted(r['seconds'])}, максимум {r['top']:.0f} °C"
     if w == "ask":

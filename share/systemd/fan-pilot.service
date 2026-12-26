@@ -1,5 +1,5 @@
 [Unit]
-Description=Fan Pilot: the laptop's fan and the temperature of the processor
+Description=Fan Pilot: fans and the temperature of the processor
 After=systemd-modules-load.service sys-kernel-debug.mount
 StartLimitIntervalSec=300
 StartLimitBurst=6
@@ -7,7 +7,6 @@ StartLimitBurst=6
 [Service]
 Type=notify
 NotifyAccess=all
-ExecCondition=/usr/local/bin/fan-pilot check
 ExecStart=/usr/local/bin/fan-pilot run
 # a crash, a hang, a stop: the firmware gets its fan back
 ExecStopPost=/usr/local/bin/fan-pilot reset

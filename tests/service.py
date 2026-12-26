@@ -1,5 +1,6 @@
 """The real engine on a pretended laptop, in real time and in folders of its own: for the tests of the window and the icon.
-python3 service.py FOLDER: runs until it is killed; FOLDER/hw.json changes the laptop: load, temp, nap, stuck, wakes."""
+python3 service.py FOLDER: runs until it is killed; FOLDER/hw.json changes the laptop: load, temp, nap, stuck, wakes.
+With FP_HWMON and FP_DMI (sim.desktop) it is a computer whose fans can only be watched."""
 
 import json, os, signal, sys, time
 
@@ -40,7 +41,7 @@ def slowly(dt):
 
 hw.go = slowly
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-p = fp.Pilot(hw)
+p = fp.Pilot(fp.Computer() if "FP_HWMON" in os.environ else hw)
 try:
     p.run()
 finally:

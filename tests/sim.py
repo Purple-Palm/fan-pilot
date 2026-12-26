@@ -21,6 +21,13 @@ fan = fp.fan
 
 
 class Fake:
+    steers, hot = True, fp.HOT
+    machine = dict(vendor="HP", product="HP Laptop 15-bw0xx", board="8332", portable=True)
+
+    @property
+    def all(self):
+        return [dict(id="own", chip="", label="", rpm=self.shown, top=fan.TOP, empty=False)]
+
     def __init__(
         self,
         load=lambda t: 5,  # percent, by the seconds since the beginning
@@ -112,6 +119,21 @@ class Fake:
         top = 2700 if self.chip < 76 else 2300  # hot: it protects itself
         cores = [[max(0, min(100, round(v + r.uniform(-9, 9) * (0 < v < 100)))), min(top, 1400 + 13 * round(v))] for _ in range(4)]
         return round(v), cores, dict(load=round(v / 4), temp=round(self.sink), mhz=300), 2700
+
+
+def desktop(d, fans=(1240, 890, 910, 870, 0, 640, 650, 0, 2100), name="nct6798", labels={}, vendor="ACME", board="1234", kind="3"):
+    """The folders in which the kernel would tell about a computer nobody can steer: FP_HWMON and FP_DMI. fans: their speeds, 0: an
+    empty socket. The first hwmon is the processor, the second the mainboard, the third the graphics card."""
+    for path, text in {
+        "dmi/sys_vendor": vendor, "dmi/board_name": board, "dmi/product_name": "Roadrunner", "dmi/chassis_type": kind,
+        "hwmon/hwmon0/name": "k10temp", "hwmon/hwmon0/temp1_input": "61500", "hwmon/hwmon1/name": name,
+        "hwmon/hwmon2/name": "amdgpu", "hwmon/hwmon2/temp1_input": "48000", "hwmon/hwmon2/fan1_input": "1530", "hwmon/hwmon2/fan1_max": "3300",
+        **{f"hwmon/hwmon1/fan{i}_input": v for i, v in enumerate(fans, 1)}, **{f"hwmon/hwmon1/fan{i}_label": v for i, v in labels.items()},
+    }.items():  # fmt: skip
+        os.makedirs(os.path.dirname(f"{d}/{path}"), exist_ok=True)
+        with open(f"{d}/{path}", "w") as f:
+            f.write(f"{text}\n")
+    return dict(FP_HWMON=d + "/hwmon", FP_DMI=d + "/dmi")
 
 
 def daily(s):

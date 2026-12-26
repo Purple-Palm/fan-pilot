@@ -1,27 +1,26 @@
-#!/usr/bin/env python3
-"""fan-pilot-ui: the window of Fan Pilot, drawn in the terminal in the colours of Arch Update (by Cactus).
+"""The screens of Fan Pilot: what is in the window and what a key or a click does. tray.py opens the window, window.py paints it.
 
-It shows what the service writes into /run/fan-pilot and sends it wishes. The service steers the fan in the background and
-does not notice whether this window is open, hidden in the tray or closed.
-    ui.py                normal use (fan-pilot-app opens it in its own Konsole; any other terminal will do too)
-    ui.py --self-test    draws every screen off-screen in many sizes; --text N [W H] prints screen N
+They show what the service writes into /run/fan-pilot and send it wishes. The service steers the fan in the background and
+does not notice whether the window is open, hidden in the tray or closed.
+    ui.py --self-test    draws every screen in many sizes (needs neither a screen nor Qt); --text N [W H] prints screen N
 """
 
-import bisect, glob, json, math, os, re, select, signal, subprocess, sys, termios, threading, time, tty
+import bisect, json, math, os, re, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
-import fan
+import fan, models
+from charts import *
 from draw import *
+from fans import LEAST, SLOWER, Fans, cut, layout, names
 from fan import CURVES, HEAT as SPAN_T, MODES, POINTS, SPEEDS, TOP, along, floor, lasted, nearest, num
 
 PREFS = os.path.expanduser("~/.config/fan-pilot.json")
-VISIBLE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "fan-pilot-visible")
-DEFAULTS = dict(animation=1, autostart=1, notify=1)
+OPEN = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "fan-pilot-visible")  # there while the window is: install.sh looks
+DEFAULTS = dict(animation=1, autostart=1, notify=1, fans={})  # fans: the models somebody has chosen
 
 TABS = ("Кулер", "Процессор", "Кривая", "Настройки", "Журнал")
 LOOK = dict(auto=IDLE, quiet=REST, cool=CHARGE, max=DRAIN, manual=LEVEL, curve=ARCH)
-WARMTH, SPEEDY = pal("#ff9f43", "#6d7bff")  # temperature and fan on the charts; the load is CYAN
 MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
 TITLE = {
     "F": ("███████╗", "██╔════╝", "█████╗  ", "██╔══╝  ", "██║     ", "╚═╝     "),
@@ -48,7 +47,6 @@ OTHERS = os.environ.get("FP_OTHERS", "/run")
 MONITORS = (("Palm Monitor", OTHERS + "/palm-monitor/state.json"), ("Overdrive", OTHERS + "/overdrive/state.json"))
 PROFILES = dict(quiet="Тихий", stock="Стандартный", beast="Производительный", custom="Пользовательский")
 REASONS = dict(brake="Аварийное снижение частоты", power="Заводской лимит мощности")
-SLOWER = 400  # the fan on the screen turns this many times slower than the real one, otherwise nobody could see it turn
 
 
 # ── words ──
@@ -56,30 +54,8 @@ def dec(v, d=1):
     return f"{v:.{d}f}".replace(".", ",").replace("-", "−")
 
 
-def wrap(text, w):
-    out = [""]
-    for word in text.split(" "):
-        if out[-1] and len(out[-1]) + 1 + len(word) > w:
-            out.append(word)
-        else:
-            out[-1] += " " * bool(out[-1]) + word
-    return out
-
-
-def cut(text, w):
-    return text if len(text) <= w else text[: max(0, w - 1)] + "…"
-
-
 def day(at):
     return f"{int(at[8:10])} {MONTHS[int(at[5:7]) - 1]}"
-
-
-def read(path):
-    try:
-        with open(path) as f:
-            return f.read()
-    except OSError:
-        return ""
 
 
 # ── data ──
@@ -87,9 +63,11 @@ def load_prefs():
     try:
         with open(PREFS) as f:
             d = json.load(f)
-        return {k: d[k] if type(d.get(k)) is int else v for k, v in DEFAULTS.items()}
-    except (OSError, ValueError, AttributeError):
-        return dict(DEFAULTS)
+        d = {k: d[k] if type(d.get(k)) is type(v) else v for k, v in DEFAULTS.items()}
+        d["fans"] = {k: v for k, v in d["fans"].items() if models.known(v)}
+        return d
+    except (OSError, ValueError, AttributeError, TypeError):
+        return dict(DEFAULTS, fans={})
 
 
 def save_prefs(d):
@@ -97,19 +75,6 @@ def save_prefs(d):
     with open(PREFS + ".new", "w") as f:
         json.dump(d, f)
     os.replace(PREFS + ".new", PREFS)
-    autostart(d["autostart"])
-
-
-def autostart(on):
-    """The icon in the tray right after login."""
-    p = os.path.expanduser("~/.config/autostart/fan-pilot.desktop")
-    text = "[Desktop Entry]\nType=Application\nName=Fan Pilot\nIcon=fanpilot\nExec=fan-pilot-app --tray\n"
-    if on and read(p) != text:
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w") as f:
-            f.write(text)
-    elif not on and os.path.exists(p):
-        os.remove(p)
 
 
 class Tasks:
@@ -152,6 +117,7 @@ class Data:
         self.live = None  # the last state of the service
         self.on = False
         self.known = False  # has it been looked for at least once?
+        self.steers = True  # can the fan of this computer be told anything? The service knows
         self.toast = None
         self.error = ""
         self.fast = []  # every second of the last quarter of an hour
@@ -200,6 +166,8 @@ class Data:
     def poll(self):
         d = fan.state()
         was, self.on, self.known = self.on, d is not None, True
+        if d:
+            self.steers = d.get("steers", True)
         if d and d.get("temp") is not None and (not self.live or d["t"] != self.live["t"]):
             p = (d["t"], d["temp"], d["rpm"], d["target"], d["load"], d["mode"])
             if not self.fast or d["t"] - self.fast[-1][0] > 0.6:
@@ -300,21 +268,22 @@ GROUPS = (
                 "Реакция на нагрев",
                 (0, 1, 2),
                 lambda v: ("быстрая", "умеренная", "плавная")[v],
-                "Быстрая лучше охлаждает, плавная реже меняет уровень шума.",
+                "Действует в тихом и усиленном режимах и в режиме по кривой. Быстрая лучше охлаждает, плавная реже меняет уровень шума.",
             ),
             (
                 "guard",
                 "Порог защиты от перегрева",
                 tuple(range(65, 81)),
                 lambda v: f"{v} °C",
-                "С этой температуры скорость растёт в любом режиме, кроме автоматического.",
+                "С этой температуры скорость растёт в любом режиме, кроме автоматического, а на 10 °C выше становится максимальной. "
+                "Отключить защиту нельзя.",
             ),
             (
                 "keep",
-                "Сохранять режим после перезагрузки",
+                "Режим после перезагрузки",
                 (0, 1),
-                None,
-                "Если выключено, после загрузки включается автоматический режим.",
+                lambda v: "прежний" if v else "автоматический",
+                "Режим, который включается вместе с ноутбуком.",
             ),
         ),
     ),
@@ -323,16 +292,16 @@ GROUPS = (
         (
             (
                 "autostart",
-                "Значок в трее при входе в систему",
+                "Значок в трее при входе",
                 (0, 1),
-                None,
-                "Показывает температуру процессора. На управление кулером не влияет.",
+                lambda v: "да" if v else "нет",
+                "Значок показывает температуру процессора. На управление кулером не влияет.",
             ),
             (
                 "notify",
                 "Уведомления",
                 (0, 1),
-                None,
+                lambda v: "только важные" if v else "выключены",
                 "Перегрев, остановка кулера и потеря связи с контроллером. Без звука.",
             ),
         ),
@@ -344,26 +313,32 @@ GROUPS = (
                 "animation",
                 "Анимация",
                 (0, 1),
-                None,
+                lambda v: "включена" if v else "выключена",
                 f"Плавные переходы и вращение кулера, замедленное в {SLOWER} раз.",
             ),
         ),
     ),
 )
-OPTIONS = [o for _, g in GROUPS for o in g]
+# the same in other words where there is nothing to steer
+WATCHED = dict(
+    autostart="Значок показывает температуру процессора.",
+    notify="Перегрев процессора. Без звука.",
+    animation=f"Плавные переходы и вращение вентиляторов, замедленное в {SLOWER} раз.",
+)
 SPANS = ((600, "10 мин"), (3600, "1 ч"), (12 * 3600, "12 ч"))
 # one chart at a time: name, column of a point, unit, smallest padding, colour
 VIEWS = (
     None,
     ("Температура", 1, "°C", 2, WARMTH),
     ("Нагрузка", 4, "%", 4, CYAN),
-    ("Скорость кулера", 2, "об/мин", 100, SPEEDY),
+    ("Скорость", 2, "об/мин", 100, SPEEDY),
 )
 
 
 class App:
-    def __init__(self, data, splash=True):
+    def __init__(self, data, splash=True, saved=lambda prefs: None):
         self.d = data
+        self.saved = saved  # told when a setting of the window or of the icon has changed
         self.tab = self.before = 0
         self.prefs = load_prefs()
         self.t0 = time.time() if splash else 0
@@ -374,7 +349,6 @@ class App:
         self.view = 0
         self.span = 0
         self.point = 0
-        self.last = time.time()
         self.mouse = (-1, -1)
         self.hover = None
         self.drag = None
@@ -382,22 +356,63 @@ class App:
         self.base = None
         self.cache = {}
         self.area = None
-        self.art = None
         self.track = None
         self.plane = None
         self.flow = 0  # how far the gradients have moved
-        self.turn = 0.0
-        self.speed = None
-        self.fans = {}
+        self.fans = Fans(self)
 
-    # ── a frame: a still layer, redrawn twice a second, and the turning fan on top of it ──
+    # ── what depends on the computer: on an unknown one the fans can only be watched ──
+    @property
+    def tabs(self):
+        return (0, 1, 2, 3, 4) if self.d.steers else (0, 1, 3, 4)
+
+    @property
+    def groups(self):
+        return GROUPS if self.d.steers else GROUPS[1:]
+
+    @property
+    def items(self):
+        return [o for _, g in self.groups for o in g]
+
+    @property
+    def top(self):
+        """The highest speed of the fan the charts speak of."""
+        if self.d.steers:
+            return TOP
+        f = fan.first(self.fans.all)
+        return self.fans.top(f) if f else 1800
+
+    def keep(self, **k):
+        """Settings of the window and of the icon."""
+        self.prefs.update(k)
+        save_prefs(self.prefs)
+        self.saved(self.prefs)
+        self.key_ = None
+
+    # ── a frame: a still layer, redrawn twice a second; the fans on it turn by themselves (Canvas.paint) ──
     @property
     def lively(self):
         return self.prefs["animation"]
 
     @property
     def fps(self):
-        return 1 if not self.lively else 8 if self.tab == 0 else 4
+        now = time.time()
+        if self.lively and (self.drag or now - self.t0 < 1.4 or now - self.tab_at < 0.35):
+            return 20
+        return 4 if self.lively else 1
+
+    def shown(self, yes):
+        """The window has appeared, or it is in the tray now: then nobody needs the list of programs."""
+        self.key_ = None
+        if yes:
+            open(OPEN, "w").close()
+        else:
+            self.d.want_tasks = False
+
+    def close(self):
+        self.d.close()
+        if os.path.exists(OPEN):
+            os.remove(OPEN)
 
     def draw(self, c, t):
         self.d.want_tasks = self.tab == 1
@@ -411,6 +426,10 @@ class App:
             self.key_ = None
             self.tab_at = t
             return
+        if self.tab not in self.tabs:
+            self.go(0)
+        if self.before not in self.tabs:
+            self.before = self.tab
         fresh = min(1, (t - self.tab_at) / 0.28) if self.lively else 1
         self.flow = int(t * 3) / 3 * 0.05 if self.lively else 0
         L = self.d.live
@@ -429,13 +448,15 @@ class App:
             self.point,
             self.d.error,
             repr(self.d.mine) if self.d.mine else 0,
+            repr(self.fans.choice) if self.fans.choice else self.fans.chosen,
             fresh,
         )
         if key != self.key_ or fresh < 1:
             c.clear()
-            self.area = self.art = self.track = self.plane = None
+            self.area = self.track = self.plane = None
             self.header(c, t)
             if not L and self.tab < 4:
+                self.fans.choice = None
                 self.nobody(c)
             else:
                 (self.home, self.processor, self.curve, self.options, self.journal)[self.tab](c, t)
@@ -443,16 +464,19 @@ class App:
             if fresh < 1:
                 c.dim(ease(fresh), 3, c.h - 3)
             if self.lively:
-                sky(c, t, 3, c.h - 2, self.ramp(), self.tab > 2 or not L)
+                solid(c, c.w - 12, 0, 12, 1)  # the buttons of the window
+                if L and self.tab < 3:
+                    solid(c, 0, c.h - 8, c.w, 6)  # no waves behind figures and charts
+                sky(c, t, self.ramp())
+            if self.fans.choice:
+                self.fans.popup(c, t)
             self.key_ = key
             self.base = c.snap()
         else:
             c.restore(self.base)
-        if self.art:
-            self.wheel(c, t, ease(fresh))
-        self.tip(c)
+        if not self.fans.choice:
+            self.tip(c)
         self.toast(c, t)
-        self.last = t
 
     def cached(self, c, name, key, y0, y1, draw):
         """Draws rows y0..y1 only when `key` changes, otherwise copies them."""
@@ -494,7 +518,7 @@ class App:
                         lerp(BG, lerp(WHITE, q if ch == "█" else lerp(BG, q, 0.42), (edge - j) / 14), out),
                     )
         c.sweep((c.w - 9) // 2, y + 7, "by Cactus", ARCH, 0.45, 33, False, ease((age - 0.35) / 0.5) * out * 0.9)
-        sky(c, t, 0, c.h, k=out)
+        sky(c, t, k=out)
 
     def mode(self):
         """The mode, also the one that has been asked for a moment ago."""
@@ -505,21 +529,22 @@ class App:
 
     def header(self, c, t):
         L = self.d.live if self.d.on else None
-        n = 0 if not L else round(L["rpm"] / TOP * 5)
+        n = 0 if not L else round(L["rpm"] / self.top * 5)
         col = self.ramp().main
         for i in range(5):
             c.put(3 + i, 1, "▰" if i < n else "▱", lerp(col, WHITE, 0.25 * i / 5) if i < n else MUTED)
         c.sweep(9, 1, "FAN PILOT", ARCH, self.flow, 50)
-        x = c.w - 3 - sum(len(n) + 4 for n in TABS) + 4
-        if L and L["temp"] is not None and self.tab:
+        called = {i: TABS[i] if i or self.d.steers else "Вентиляторы" for i in self.tabs}
+        x = c.w - 3 - sum(len(n) + 4 for n in called.values()) + 4
+        if L and L["temp"] is not None and (self.tab or not self.d.steers):
             c.put(20, 1, f"{L['temp']:.0f} °C", heat(L["temp"]), bold=True)
-            text = f"{num(L['rpm'])} об/мин"
+            text = f"{num(L['rpm'])} об/мин" if L["rpm"] or self.d.steers else f"нагрузка {L['load']} %"
             if 27 + len(text) + 3 < x:
                 c.put(27, 1, text, DIM)
-        spot = []
+        spot = {}
         for i in range(c.w - 6):
             c.put(3 + i, 2, "─", lerp(BG, ARCH(i / c.w - self.flow * 0.4), 0.30))
-        for i, n in enumerate(TABS):
+        for i, n in called.items():
             c.put(
                 x,
                 1,
@@ -528,7 +553,7 @@ class App:
                 bold=i == self.tab,
             )
             c.hit(x - 2, 0, len(n) + 4, f"tab{i}", 3)
-            spot.append((x, len(n)))
+            spot[i] = x, len(n)
             x += len(n) + 4
         k = ease((t - self.tab_at) / 0.28) if self.lively else 1
         (ax, aw), (bx, bw) = spot[self.before], spot[self.tab]
@@ -544,23 +569,29 @@ class App:
         full = self.mode() == "max"
         hov = self.hover == "space"
         texts = ["▶ Запустить службу"] if not on else ["◂ Вернуть прежний режим", "◂ Прежний режим"] if full else ["▲ Включить максимум", "▲ Максимум"]
+        watching = on and not self.d.steers
         col = (REST if full else DRAIN).main if on else GOOD
         note = "● Служба активна" if on else "○ Служба не запущена"
         keys = {
-            0: [("↑↓", "режим"), ("←→", "скорость")] if on else [],
+            0: ([] if len(self.fans.all) < 2 else [("←→", "вентилятор")]) if watching else [("↑↓", "режим"), ("←→", "скорость")] if on else [],
             1: [],
             2: [("←→", "точка"), ("↑↓", "скорость"), ("+ −", "температура"), ("Ins Del", "число точек")] if on else [],
             3: [("↑↓", "выбор"), ("←→", "изменить")],
             4: [("↑↓", "прокрутка")],
-        }[self.tab] + [("Tab", "раздел"), ("Q", "закрыть")]
+        }[self.tab]
+        if on and not self.tab and self.fans.all:
+            keys.append(("Enter", "модель"))
+        keys += [("Tab", "раздел"), ("Q", "закрыть")]
         room = c.w - 3 - len(note) - 3
         wide = lambda: sum(len(k) + len(v) + 4 for k, v in keys) - 3
         # the long name of the button only where it pushes nothing out
-        text = next((v for v in texts if 15 + len(v) + wide() <= room), texts[-1])
-        x = c.badge(3, y, text, WHITE if hov else col, lerp(BG, col, 0.50 if hov else 0.24))
-        c.hit(3, y - 1, x - 3, "space", 3)
-        c.put(x + 1, y, "Пробел", DIM)
-        x += 7
+        x = 3
+        if not watching:
+            text = next((v for v in texts if 15 + len(v) + wide() <= room), texts[-1])
+            x = c.badge(3, y, text, WHITE if hov else col, lerp(BG, col, 0.50 if hov else 0.24))
+            c.hit(3, y - 1, x - 3, "space", 3)
+            c.put(x + 1, y, "Пробел", DIM)
+            x += 7
         if self.d.error:
             c.right(c.w - 3, y, cut("● " + self.d.error, c.w - x - 6), BAD)
             return
@@ -568,7 +599,7 @@ class App:
             keys.pop(-2 if len(keys) > 1 else 0)
         x = max(x + 3, (c.w - wide()) // 2) if (c.w + wide()) // 2 <= room else room - wide()
         for k, v in keys:
-            act = {"Tab": "tab#hint", "Q": "q#hint"}.get(k)
+            act = {"Tab": "tab#hint", "Q": "q#hint", "Enter": "enter#hint"}.get(k)
             hot = act and self.hover == act
             c.put(x, y, k, WHITE if hot else TEXT)
             c.put(x + len(k) + 1, y, v, TEXT if hot else DIM)
@@ -599,23 +630,35 @@ class App:
             c.center(y, "Подключение к службе…", DIM)
             return
         c.center(y, "Служба не запущена", WHITE, bold=True)
-        c.center(y + 2, "Кулером управляет прошивка ноутбука.", TEXT)
+        c.center(y + 2, "Кулером управляет прошивка компьютера.", TEXT)
         c.center(y + 3, "Чтобы запустить службу Fan Pilot, нажмите пробел.", DIM)
 
-    # ── screen 1: the fan ──
+    # ── screen 1: the fan, or all of them ──
     def chart(self, c):
         """The height of the chart at the bottom of the first two screens."""
         return 0 if c.h < 33 else min(max(7, c.h - 28), 12 + (c.h - 40) // 2)
 
     def home(self, c, t):
         L = self.d.live
+        fans = self.fans.all
+        if not self.d.steers and len(fans) != 1:
+            self.crowd(c, t, len(fans))
+            return
         low = c.h - 3
         chart = self.chart(c)
         body = low - 4 - (chart + 1 if chart else 0)
-        h = min(body, 27, (c.w - 50) // 2)
-        self.art = (3, 4 + (body - h) // 2, h)
+        h = min(body - 1, 27, (c.w - 50) // 2)
+        if len(fans) > 1:
+            self.fans.grid(c, 3, 4, 2 * h, body)
+        else:
+            self.wheel(c, 3, 4 + (body - h - 1) // 2, h, fans[0])
         x = 3 + 2 * h + 4
         w = c.w - 3 - x
+        if chart:
+            self.history(c, t, low, chart)
+        if not self.d.steers:
+            self.watched(c, x, w, body, fans[0])
+            return
         # what there is room for besides the bare minimum, the most useful first
         spare = body - 14
         got = set()
@@ -624,18 +667,56 @@ class App:
                 spare -= rows
                 got.add(what)
         y = 4 + spare // 2
-        c.heading(x, y, w, "Скорость кулера", "управление: " + ("прошивка" if L["target"] is None else "Fan Pilot"))
+        section(c, x, y, w, "СКОРОСТЬ КУЛЕРА", note="управление: " + ("прошивка" if L["target"] is None else "Fan Pilot"))
         y += 1 + ("speed" in got)
         self.home_speed(c, t, x, y, w, L)
         y += 4 + ("slider" in got) + ("big" in got)
         self.home_slider(c, t, x, y, w, L)
         y += 2 + ("head" in got)
-        c.heading(x, y, w, "Режим работы", "с " + time.strftime("%H:%M", time.localtime(L["since"])))
+        section(c, x, y, w, "РЕЖИМ РАБОТЫ", note="с " + time.strftime("%H:%M", time.localtime(L["since"])))
         self.home_modes(c, t, x, y + 1, w, 1 + ("loose" in got), L)
         if "facts" in got:
             self.home_facts(c, x, y + 1 + (12 if "loose" in got else 7), w, 1 + ("labels" in got) + ("details" in got), L)
+
+    def crowd(self, c, t, n):
+        """Many fans, or none: they get the whole width, the chart only what they leave."""
+        low = c.h - 3
+        chart = min(12, self.chart(c))
+        if n and layout(n, c.w - 6, low - 5 - chart)[0] < 9:
+            chart = 0
         if chart:
             self.history(c, t, low, chart)
+            low -= chart + 1
+        if not n:  # then the processor is all there is to show
+            y = max(9, low - 8)
+            section(c, 3, y, c.w - 6, "ПРОЦЕССОР")
+            self.home_facts(c, 3, y + 1, c.w - 6, 3, self.d.live)
+            low = y
+        self.fans.grid(c, 3, 4, c.w - 6, low - 4)
+
+    def watched(self, c, x, w, body, f):
+        """Next to the only fan of a computer that does not let anybody steer it: its speed, its model, the processor."""
+        L = self.d.live
+        airy = body >= 19
+        y = 4 + max(0, body - 17 - 2 * airy) // 2
+        section(c, x, y, w, "СКОРОСТЬ ВЕНТИЛЯТОРА", note="наблюдение")
+        y += 1 + airy
+        q = big(c, x, y, str(f["rpm"] or 0), ARCH, self.flow) + 2
+        c.put(q, y, "об/мин", WHITE, bold=True)
+        text, col = self.words(L)
+        for i, l in enumerate(wrap("● " + text, x + w - q)[:2]):
+            c.put(q + 2 * bool(i), y + 2 + i, l, TEXT if col is GOOD else col)
+        c.put(q, y + 2, "●", col)
+        y += 5 + airy
+        section(c, x, y, w, "ВЕНТИЛЯТОР")
+        y += 1
+        for name, value, col in self.fans.facts(f):
+            c.put(x, y, name, DIM)
+            c.put(x + 12, y, cut(value, w - 12), col)
+            y += 1
+        y += 1
+        section(c, x, y, w, "ПРОЦЕССОР")
+        self.home_facts(c, x, y + 1, w, 3, L)
 
     def home_speed(self, c, t, x, y, w, L):
         end = x + w
@@ -698,7 +779,7 @@ class App:
             on, hov = k == m, self.hover == "mode:" + k
             r = y + i * step
             if on:
-                c.band(x, r, w, lambda j: lerp(BG, ARCH(j / w * 0.6 - self.flow), 0.5), ARCH(-self.flow))
+                pill(c, x, r, w, self.flow * 10)
                 c.put(x + 2, r, "▸", WHITE, bold=True)
             c.put(x + 4, r, name, WHITE if on or hov else TEXT, bold=on)
             short, more = ABOUT[k]
@@ -714,7 +795,7 @@ class App:
         want = self.d.setting("rpm") if own else L["target"]
         at = lambda rpm: x + round(rpm / TOP * (w - 1))
         ramp = self.ramp()
-        c.bar(x, y, w, L["rpm"] / TOP, lambda i: ramp(i / 90 - self.flow))
+        level(c, x, y, w, L["rpm"] / TOP, lambda i: ramp(i / 90 - self.flow))
         low = L["floor"] if L["target"] is not None else 0
         for i in range(x, x + w):
             r = (i - x) / (w - 1) * TOP
@@ -785,32 +866,28 @@ class App:
                 c.put(q, y + 2, next((m for m in more if len(m) <= cw), ""), MUTED)
             c.hit(q, y, cw, key + "#" + name, rows)
 
-    def wheel(self, c, t, k):
-        """The fan itself. It turns as fast as the real one, 400 times slower."""
+    def wheel(self, c, x, y, h, f):
+        """One big fan: the temperature in its middle, below it how much of its speed it has, and the model."""
         L = self.d.live
-        x, y, h = self.art
-        if h not in self.fans:
-            self.fans[h] = Fan(h)
-        f = self.fans[h]
-        dt = min(0.5, max(0, t - self.last))
-        real = L["rpm"] if self.d.on else 0
-        self.speed = real if self.speed is None or not self.lively else self.speed + (real - self.speed) * min(1, dt * 3)
-        if self.lively:
-            self.turn = (self.turn + self.speed / 60 / SLOWER * dt) % 1
+        mark = None
+        if self.d.steers:
+            want = self.d.setting("rpm") if self.mode() == "manual" and L["target"] is not None else L["target"]
+            mark = want if want is None else max(want, L["target"])
+        self.fans.paint(c, x, y, h, f, self.ramp() if self.d.steers else ARCH, mark)
         temp = L["temp"]
-        col = heat(temp) if temp is not None and self.d.on else MUTED
-        want = self.d.setting("rpm") if self.mode() == "manual" and L["target"] is not None else L["target"]
-        f.scale(c, x, y, self.speed / TOP, self.ramp(), None if want is None else max(want, L["target"]) / TOP, k)
-        hub = lerp(BG, PANEL2, k)
-        f.draw(c, x, y, self.turn, col, hub, k)
-        mid = y + h // 2
+        room = 1.7 * h * models.model(self.fans.model(f)[0])[3] - 1  # columns the hub has
         text = "—" if temp is None else f"{temp:.0f} °C"
-        c.center(mid - (h > 15), text, lerp(BG, WHITE, k), x, 2 * h, bold=True, bg=hub)
-        if h > 15:
-            word = "" if temp is None else "высокая" if temp >= 80 else "повышена" if temp >= 62 else "норма"
-            c.center(mid + 1, word, lerp(BG, col, k), x, 2 * h, bg=hub)
-        # the opening of the dial
-        c.center(y + h - 1, f"{L['rpm'] / TOP * 100:.0f} %", lerp(BG, TEXT, k), x, 2 * h)
+        word = "" if temp is None else "высокая" if temp >= 80 else "повышена" if temp >= 62 else "норма"
+        two = h > 15 and word and len(word) <= room
+        mid = y + h // 2
+        if len(text) <= room:
+            c.center(mid - bool(two), text, WHITE, x, 2 * h, bold=True)
+        if two:
+            c.center(mid + h % 2, word, heat(temp), x, 2 * h)
+        c.center(y + h - 1, "—" if f["rpm"] is None else f"{f['rpm'] / self.fans.top(f) * 100:.0f} %", TEXT, x, 2 * h)
+        known = self.fans.model(f)[1]
+        c.center(y + h, cut(self.fans.about(f), 2 * h), TEXT if self.hover == "fan0" else DIM if known else MUTED, x, 2 * h)
+        c.hit(x, y, 2 * h, "fan0", h + 1)
 
     # ── the chart of the last hours ──
     def strip(self, c, x, y, w, h):
@@ -822,7 +899,9 @@ class App:
             c.hit(end - len(n) - 1, y, len(n) + 2, key)
             end -= len(n) + 3
         px = x + 10
-        names = [("Все", WHITE)] + [(f"{n}, {'%' if u == 'об/мин' and not self.view else u}", col) for n, _, u, _, col in VIEWS[1:]]
+        views = VIEWS[1:] if self.fans.all else VIEWS[1:3]  # no line for a fan nobody knows anything about
+        self.view = min(self.view, len(views))
+        names = [("Все", WHITE)] + [(f"{n}, {'%' if u == 'об/мин' and not self.view else u}", col) for n, _, u, _, col in views]
         if w < 100:
             names = [(n.split(",")[0].split()[0], col) for n, col in names]
         for i, (n, col) in enumerate(names):
@@ -867,14 +946,14 @@ class App:
             marks = [(vals[-1], show(vals[-1]) + (f" {unit}" if col_ != 2 else ""), color)]
         else:
             lo, hi = 0, 100
-            series = [(line(4), lerp(BG, CYAN, 0.7)), (line(2, 100 / TOP), SPEEDY), (line(1), WARMTH)]
+            series = [(line(4), lerp(BG, CYAN, 0.7)), (line(2, 100 / self.top) if len(views) > 2 else [], SPEEDY), (line(1), WARMTH)]
             show = lambda v: f"{v:.0f}"
             p = pts[-1]
             marks = [
                 (p[1], f"{p[1]:.0f} °C", WARMTH),
-                (p[2] * 100 / TOP, f"{p[2] * 100 / TOP:.0f} %", SPEEDY),
+                (p[2] * 100 / self.top, f"{p[2] * 100 / self.top:.0f} %", SPEEDY),
                 (p[4], f"{p[4]} %", CYAN),
-            ]
+            ][:: 1 if len(views) > 2 else 2]
         for r in (0, H // 2, H - 1):
             v = hi - (hi - lo) * (r + 0.5) / H
             if not self.view:
@@ -899,6 +978,7 @@ class App:
                 c.put(px - 2, Y + H, time.strftime("%H:%M", time.localtime(q)), MUTED)
             q += step
         c.right(X + W, Y + H, "сейчас", MUTED)
+        solid(c, x, Y, w, H + 1)
         self.area = ("strip", X, Y, W, H, x0, x1, pts, [p[0] for p in pts])
 
     def plate(self, c, mx, my, head, body, col=WHITE):
@@ -908,7 +988,9 @@ class App:
         h = len(body) + 2
         x = mx + 2 if mx + 2 + w < c.w - 2 else mx - w - 1
         y = max(3, min(my - 1, c.h - 3 - h))
-        c.window(x, y, w, h, head, lerp(PANEL, col, 0.6), WHITE)
+        c.fill(x, y, w, h, POPUP)
+        c.frame(x, y, w, h, lerp(POPUP, col, 0.6), POPUP)
+        c.put(x + 2, y, f" {head} ", WHITE, POPUP, True)
         for r, (a, b, tone) in enumerate(body):
             c.put(x + 2, y + 1 + r, a, DIM)
             c.put(x + 2 + side, y + 1 + r, b, tone)
@@ -919,18 +1001,18 @@ class App:
         L = self.d.live
         if self.drag:
             return
-        if self.art and L:
-            x, y, h = self.art
-            if math.hypot(mx + 0.5 - x - h, 2 * (my + 0.5 - y) - h) < h:
-                temp = L["temp"]
-                body = [
-                    ("Скорость", f"{num(L['rpm'])} об/мин, {L['rpm'] / TOP * 100:.0f} % от максимальной", WHITE),
-                    ("Задано", "управляет прошивка" if L["target"] is None else f"{num(L['target'])} об/мин, белая метка", TEXT),
-                    ("Цвет", "температура процессора" + ("" if temp is None else f", {temp:.0f} °C"), heat(temp or 0)),
-                    ("Вращение", f"замедлено в {SLOWER} раз", TEXT),
-                ]
-                self.plate(c, mx, my, "Кулер", body, self.ramp().main)
-                return
+        fans = self.fans.all
+        if L and self.hover and self.hover[:3] == "fan" and int(self.hover[3:]) < len(fans):
+            i = int(self.hover[3:])
+            f = fans[i]
+            own = self.d.steers and f["id"] == "own"
+            speed = "нет данных" if f["rpm"] is None else f"{num(f['rpm'])} об/мин, {f['rpm'] / self.fans.top(f) * 100:.0f} % от максимальной"
+            body = [("Скорость", speed, WHITE)]
+            if own:
+                body.append(("Задано", "управляет прошивка" if L["target"] is None else f"{num(L['target'])} об/мин, белая метка", TEXT))
+            body += self.fans.facts(f) + [("Вращение", f"замедлено в {SLOWER} раз", DIM), ("Щелчок", "выбор модели", DIM)]
+            self.plate(c, mx, my, names(fans)[i], body, self.ramp().main if own else ARCH.main)
+            return
         if not self.area:
             return
         kind, X, Y, W, H, x0, x1, pts, xs = self.area
@@ -946,9 +1028,10 @@ class App:
         body = [
             ("Температура", f"{p[1]:.0f} °C", WARMTH),
             ("Нагрузка", f"{p[4]} %", CYAN),
-            ("Кулер", f"{num(p[2])} об/мин{goal}", SPEEDY),
-            ("Режим", MODES.get(p[5], "—"), TEXT),
+            ("Скорость", f"{num(p[2])} об/мин{goal}", SPEEDY),
         ]
+        if self.d.steers:
+            body.append(("Режим", MODES.get(p[5], "—"), TEXT))
         for r in range(H):
             if c.ch[Y + r][mx] in " ▀┈":
                 c.put(mx, Y + r, "│", MUTED)
@@ -983,7 +1066,7 @@ class App:
             c.put(q, y + 2, f"максимум за 10 мин: {top:.0f} °C" if w - (q - x) > 24 else f"до {top:.0f} °C", DIM)
 
         def graphics(y):
-            c.heading(x, y, w, "Графика")
+            section(c, x, y, w, "ГРАФИКА")
             px = x
             for text, col in (
                 (g.get("temp") is not None and f"{g['temp']:.0f} °C", heat(g.get("temp") or 0)),
@@ -998,10 +1081,10 @@ class App:
 
         def minutes(y):
             n = min(10, (w - 14) // 3)
-            c.heading(x, y, w - 2 * n - 5, "За 10 минут")
+            section(c, x, y, w - 2 * n - 5, "ЗА 10 МИНУТ")
             for i, name in enumerate(("мин.", "средн.", "макс.")):
                 c.right(x + w - (2 - i) * n, y, name, MUTED)
-            for i, (name, k, unit) in enumerate((("Температура", 1, " °C"), ("Нагрузка", 4, " %"), ("Кулер, об/мин", 2, ""))):
+            for i, (name, k, unit) in enumerate((("Температура", 1, " °C"), ("Нагрузка", 4, " %"), ("Скорость, об/мин", 2, ""))):
                 v = [p[k] for p in recent]
                 c.put(x, y + 1 + i, name, DIM)
                 for j, q in enumerate((min(v), sum(v) / len(v), max(v))):
@@ -1012,7 +1095,7 @@ class App:
                 c.put(x, y + i, l, col)
 
         # what there is to show, the most important first
-        parts = [(1, lambda y: c.heading(x, y, w, "Температура", "процессор")), (4, degrees), (2, lambda y: self.gauge(c, x, y, w, temp or 0, top))]
+        parts = [(1, lambda y: section(c, x, y, w, "ТЕМПЕРАТУРА", note="процессор")), (4, degrees), (2, lambda y: self.gauge(c, x, y, w, temp or 0, top))]
         if L["cap"]:
             slow = wrap(f"Частота снижена до {dec(L['cap'] / 1000)} ГГц из-за нагрева. Увеличьте скорость кулера.", w)
             parts.append((len(slow), lambda y: lines(y, slow)))
@@ -1028,7 +1111,7 @@ class App:
             note = words("note", REASONS, o.get("throttle"))
 
             def profile(y):
-                c.heading(x, y, w, "Профиль процессора", o["who"])
+                section(c, x, y, w, "ПРОФИЛЬ ПРОЦЕССОРА", note=o["who"])
                 c.put(x, y + 1, cut("   ".join(filter(None, now)), w), TEXT)
                 lines(y + 2, [cut(note, w)] if note else [])
 
@@ -1048,7 +1131,7 @@ class App:
         """The right side: every core with its last five minutes, and the programs that keep them busy."""
         cores = L["cores"]
         airy = low - y >= 18
-        c.heading(x, y, w, "Ядра", f"общая нагрузка {L['load']} %")
+        section(c, x, y, w, "ЯДРА", note=f"общая нагрузка {L['load']} %")
         y += 1 + airy
         n = len(cores) or 1
         cols = 2 if n <= 4 else 4
@@ -1066,7 +1149,7 @@ class App:
             c.put(px, py, name, DIM)
             c.put(px + len(name) + 2, py, f"{load} %", WHITE, bold=True)
             c.right(px + cw, py, "—" if not mhz else f"{dec(mhz / 1000)} ГГц", TEXT if cw > 24 else DIM)
-            c.line(px, py + 1, cw, load / 100, col)
+            line(c, px, py + 1, cw, load / 100, col)
             if h > 3:
                 pts = bins([(a, v[i]) for a, v in self.d.cores if i < len(v)], end - 300, end, cw * 2)
                 under(c, px, py + 2, cw, h - 3, pts, col, 0, 100, end - 300, end, 0.35)
@@ -1074,7 +1157,7 @@ class App:
         y += rows * h
         if y + 1 >= low:
             return
-        c.heading(x, y, w, "Процессы", "доля процессора")
+        section(c, x, y, w, "ПРОЦЕССЫ", note="доля процессора")
         tasks = self.d.tasks
         if tasks is None:
             c.put(x, y + 1, "Сбор данных…", MUTED)
@@ -1084,7 +1167,7 @@ class App:
             r = y + 1 + i
             side = min(27, w // 2)
             c.put(x, r, cut(name, side - 7) + (f" ×{count}" if count > 1 else ""), TEXT if i < 3 else DIM)
-            c.line(x + side, r, w - side - 9, share / 100, WARMTH if share > 25 else CYAN)
+            line(c, x + side, r, w - side - 9, share / 100, WARMTH if share > 25 else CYAN)
             c.right(x + w, r, f"{dec(share)} %", WHITE if i < 3 else DIM)
 
     def history(self, c, t, low, chart):
@@ -1116,7 +1199,7 @@ class App:
         """30 to 100 degrees. The bright mark is the hottest moment; from the red part on the protection works."""
         part = lambda v: max(0, min(1, (v - 30) / 70))
         g = self.d.setting("guard") or 75
-        c.bar(x, y, w, part(temp), lambda i: heat(30 + 70 * i / (w - 1)))
+        level(c, x, y, w, part(temp), lambda i: heat(30 + 70 * i / (w - 1)))
         for i in range(w):
             if c.ch[y][x + i] == " " and i / w >= part(g):
                 c.put(x + i, y, " ", bg=lerp(BG, BAD, 0.30))
@@ -1139,7 +1222,7 @@ class App:
         X, Y = 10, 7 + airy
         W, H = c.w - 3 - X - side, low - Y - 1
         # head: is it in use, and where to begin
-        c.heading(3, 4, c.w - 6, "Кривая скорости", "скорость кулера по температуре процессора")
+        section(c, 3, 4, c.w - 6, "КРИВАЯ СКОРОСТИ", note="скорость кулера по температуре процессора")
         y = 5 + airy
         q = 3
         hov = self.hover == "mode:curve"
@@ -1229,18 +1312,19 @@ class App:
             c.put(i, j, "●", col, tint)
             c.put(i + 1, j, "▌", tint)
             c.hit(i - 2, j - 1, 5, f"point{m}", 3)
+        solid(c, X, Y, W, H + 1)
         self.plane = (X, Y, W, H)
         if not side:
             return
         x = X + W + 4
         w = c.w - 3 - x
         v, r = pts[n]
-        c.heading(x, Y, w, f"Точка {n + 1} из {len(pts)}")
+        section(c, x, Y, w, f"ТОЧКА {n + 1} ИЗ {len(pts)}")
         for i, (name, value) in enumerate((("Температура", f"{v} °C"), ("Скорость", f"{num(r)} об/мин"))):
             c.put(x, Y + 1 + i, name, DIM)
             c.right(x + w, Y + 1 + i, value, WHITE)
         y = Y + 4
-        c.heading(x, y, w, "Обозначения")
+        section(c, x, y, w, "ОБОЗНАЧЕНИЯ")
         for sign, col, words in (
             ("⣿⣿", lerp(BG, IDLE.main, 0.75), "работа прошивки" if seen else "прошивка: нет данных"),
             ("  ", BAD, "зона защиты"),
@@ -1250,7 +1334,7 @@ class App:
             c.put(x, y, sign, col, lerp(BG, BAD, 0.3) if sign == "  " else None)
             c.put(x + 3, y, cut(words, w - 3), DIM)
         y += 2
-        c.heading(x, y, w, "Мышь")
+        section(c, x, y, w, "МЫШЬ")
         for name, what in (("Тянуть точку", "переместить"), ("Щелчок", "добавить"), ("Правая кнопка", "удалить")):
             y += 1
             if y < low:
@@ -1308,63 +1392,75 @@ class App:
         return self.prefs[k] if k in self.prefs else self.d.setting(k)
 
     def options(self, c, t):
-        """The groups of settings, one below the other, in the middle of a wide window."""
-        W = min(c.w - 6, 96)
-        x = (c.w - W) // 2
-        room = c.h - 7
-        lines = [wrap(o[4], W - 4) for o in OPTIONS]
-        full = len(GROUPS) + sum(map(len, lines)) + 2 * len(OPTIONS)
-        roomy = room >= full + 1  # every option explains itself; otherwise only the chosen one
-        airy = room >= full + len(GROUPS)
-        gap = room >= len(OPTIONS) + 2 * len(GROUPS) + max(map(len, lines)) + len(GROUPS) - 1
-        y = 4 + max(0, room - full - 1 - 2 * airy) // 3 * roomy
-        i = 0
-        for g, items in GROUPS:
-            c.heading(x, y, W, g)
-            y += 1
-            for k, name, vals, show, _ in items:
+        """Names, controls and values in three columns; what the chosen one means stands beside it, in a low or narrow window below."""
+        n, heads = len(self.items), len(self.groups)
+        self.row = min(self.row, n - 1)
+        side = c.w >= 118
+        room = c.h - 7 - 3 * (not side)
+        loose = room >= n * 2 + heads * 2 - 1  # an empty line after every row
+        gap = room >= (n * 2 + heads * 3 - 3 if loose else n + heads * 2 - 1)
+        W = 76 if side else min(c.w - 6, 100)
+        X = 40
+        y, i = 4, 0
+        for g, items in self.groups:
+            c.sweep(3, y, g, ARCH, 0, 50)
+            y += 1 + loose
+            for k, name, vals, show, hint in items:
                 on = i == self.row
                 hov = bool(self.hover) and re.match(rf"(row|less|more|flip|pick){i}\b", self.hover)
-                v = self.value(k)
+                if on or hov:
+                    self.lit(c, y, W, on, side)
                 if on:
-                    c.band(x, y, W, lambda j: lerp(BG, ARCH(j / W * 0.5 - self.flow), 0.45), ARCH(-self.flow))
-                    c.put(x + 2, y, "▸", WHITE, bold=True)
-                c.put(x + 4, y, name, WHITE if on or hov else TEXT, bold=on)
-                c.hit(x, y, W, f"row{i}")
-                end = x + W - 1
+                    here = y, hint if self.d.steers else WATCHED[k]
+                c.put(6, y, name, WHITE if on else TEXT, bold=on)
+                c.hit(3, y, X - 6, f"row{i}")
+                v = self.value(k)
                 if v is None:
-                    c.right(end, y, "—", DIM)
-                elif not show:
-                    word = "ВКЛ" if v else "ВЫКЛ"
-                    c.badge(end - len(word) - 2, y, word, GOOD if v else DIM)
-                    c.hit(end - 8, y, 9, f"flip{i}")
+                    c.put(X + 21, y, "—", DIM)
                 else:
-                    self.scale(c, end, y, i, vals.index(min(vals, key=lambda q: abs(q - v))), len(vals), show(v), on)
-                y += 1
-                if roomy or on:
-                    for l in lines[i]:
-                        c.put(x + 4, y, l, DIM if on else MUTED)
-                        y += 1
-                y += roomy
+                    if len(vals) == 2:
+                        c.put(X + 1, y, "━" * 4, GOOD if v else MUTED)
+                        c.put(X + (4 if v else 1), y, "●", WHITE if v else DIM)
+                        c.hit(X, y, W + 3 - X, f"flip{i}")
+                    else:
+                        self.scale(c, X, y, i, vals.index(min(vals, key=lambda q: abs(q - v))), len(vals), on)
+                    c.put(X + 21, y, show(v), WHITE if on else TEXT if v or len(vals) > 2 else DIM, bold=on)
+                y += 1 + loose
                 i += 1
-            y += airy if roomy else gap
+            y += gap
+        if side:
+            x = 3 + W
+            text = wrap(here[1], c.w - 9 - x)
+            y = max(3, min(here[0] - 1, c.h - 5 - len(text)))
+            c.panel(x, y, c.w - 3 - x, len(text) + 2, PANEL2)
+            for q, l in enumerate(text):
+                c.put(x + 3, y + 1 + q, l, TEXT)
+        else:
+            solid(c, 3, c.h - 7, c.w - 6, 5)  # no waves behind the words
+            for q, l in enumerate(wrap(here[1], c.w - 6)[:3]):
+                c.put(3, c.h - 6 + q, l, DIM)
 
-    def scale(self, c, end, y, i, at, n, text, on):
-        """One of many values: arrows, a line with a mark on it, and the value itself."""
-        w = 16
-        x = end - 11 - w - 2
-        c.right(end, y, text, WHITE if on else TEXT, bold=on)
-        c.put(x - 2, y, "◂", WHITE if on else MUTED)
-        c.put(x + w + 1, y, "▸", WHITE if on else MUTED)
-        c.hit(x - 3, y, 3, f"less{i}")
-        c.hit(x + w, y, 3, f"more{i}")
-        mark = round(at / (n - 1) * (w - 1))
+    def lit(self, c, y, w, on, side):
+        """A row that is chosen, or only under the mouse."""
         for q in range(w):
-            c.put(x + q, y, "●" if q == mark else "━", WHITE if q == mark else ARCH(q / 40) if q < mark else MUTED if on else FAINT)
-            c.hit(x + q, y, 1, f"pick{i}:{round(q / (w - 1) * (n - 1))}")
+            k = (0.26 if on else 0.35) * (1 if side and on else min(1, (w - q) / 24))
+            c.put(3 + q, y, " ", bg=lerp(BG, ARCH(q / 130 + 0.02) if on else FAINT, k))
+        if on:
+            c.put(3, y, "▌", PINK)
+
+    def scale(self, c, x, y, i, at, n, on):
+        """One of many values: a line with a mark on it, between two arrows."""
+        c.put(x - 2, y, "◂", PINK if on else MUTED)
+        c.put(x + 16, y, "▸", PINK if on else MUTED)
+        c.hit(x - 3, y, 3, f"less{i}")
+        c.hit(x + 15, y, 4, f"more{i}")
+        mark = round(at / (n - 1) * 13)
+        for q in range(14):
+            c.put(x + 1 + q, y, "●" if q == mark else "━", WHITE if q == mark else ARCH(q / 40) if q < mark else FAINT)
+            c.hit(x + 1 + q, y, 1, f"pick{i}:{round(q / 13 * (n - 1))}")
 
     def change(self, i, way, to=None):
-        k, n, vals, *_ = OPTIONS[i]
+        k, n, vals, *_ = self.items[i]
         self.row = i
         v = self.value(k)
         if v is None:
@@ -1376,8 +1472,7 @@ class App:
         if new == v:
             return
         if k in self.prefs:
-            self.prefs[k] = new
-            save_prefs(self.prefs)
+            self.keep(**{k: new})
         else:
             self.d.set(**{k: new})
         self.key_ = None
@@ -1393,12 +1488,12 @@ class App:
             cooled=("▼", GOOD),
             ask=("·", CYAN),
             asleep=("·", MUTED),
-            deaf=("!", WARN),
-            still=("!", BAD),
+            deaf=("⚠", WARN),
+            still=("⚠", BAD),
             turns=("✓", GOOD),
-            blind=("!", BAD),
+            blind=("⚠", BAD),
             sees=("✓", GOOD),
-            error=("!", BAD),
+            error=("✗", BAD),
         )
         out = []
         last = n = None
@@ -1443,7 +1538,7 @@ class App:
             if l is None:
                 continue
             if l[1] is None:
-                c.heading(3, y + i, w, l[0], f"ещё строк ниже: {self.scroll}" if self.scroll and not i else "")
+                section(c, 3, y + i, w, l[0].upper(), note=f"ещё строк ниже: {self.scroll}" if self.scroll and not i else "")
                 continue
             tm, ic, col, title, text, *first = l
             c.put(4, y + i, tm, MUTED)
@@ -1464,6 +1559,8 @@ class App:
         """Space: everything the fan has, and back."""
         if not self.d.on:
             self.d.begin()
+        elif not self.d.steers:
+            pass
         elif self.mode() == "max":
             back = (self.d.live or {}).get("before") or "auto"
             self.d.set(mode=back if back != "max" else "auto")
@@ -1471,28 +1568,32 @@ class App:
             self.d.set(mode="max")
 
     def by_hand(self, rpm):
-        if self.d.on:
+        if self.d.on and self.d.steers:
             self.d.set(mode="manual", rpm=rpm)
 
     def key(self, k):
+        if self.fans.choice and k not in ("ctrl-q", "ctrl-w"):
+            self.fans.key(k)
+            self.key_ = None
+            return
         k = {"й": "q", "Й": "q", "Q": "q"}.get(k, k)
         tab = self.tab
         step = {"up": -1, "down": 1, "pgup": -10, "pgdn": 10}.get(k)
         side = {"left": -1, "right": 1}.get(k)
         if k not in ("drag", "drop"):
             self.d.error = ""
-        if k in ("q", "ctrl-c"):
+        if k in ("q", "ctrl-q", "ctrl-w"):
             self.quit = True
         elif k == "space":
             self.full()
         elif k in ("1", "2", "3", "4", "5"):
-            self.go(int(k) - 1)
+            self.go(self.tabs[min(int(k), len(self.tabs)) - 1])
         elif k[:4] == "tab" + k[3:4] and k[3:4].isdigit():
             self.go(int(k[3]))
         elif k == "tab":
-            self.go((tab + 1) % 5)
+            self.go(self.tabs[(self.tabs.index(tab) + 1) % len(self.tabs)])
         elif k == "backtab":
-            self.go((tab - 1) % 5)
+            self.go(self.tabs[self.tabs.index(tab) - 1])
         elif k == "drop":
             self.drag = None
             self.key_ = None
@@ -1532,6 +1633,17 @@ class App:
         elif k[:4] == "pick":
             i, q = map(int, k[4:].split(":"))
             self.change(i, 0, q)
+        elif k[:3] == "fan" and k[3:].isdigit():
+            self.fans.open(int(k[3:]))
+            self.key_ = None
+        elif tab == 0 and k == "enter":
+            if self.d.on:
+                self.fans.open(self.fans.chosen)
+        elif tab == 0 and not self.d.steers:
+            n = len(self.fans.all)
+            to = self.fans.chosen + (side or (step or 0) * self.fans.cols)
+            if 0 <= to < n:
+                self.fans.chosen = to
         elif tab == 0 and k in ("up", "down"):
             m = list(MODES)
             if self.d.on:
@@ -1566,168 +1678,13 @@ class App:
         elif tab == 2 and k == "enter":
             self.key("mode:curve")
         elif tab == 3 and step:
-            self.row = (self.row + (step > 0) - (step < 0)) % len(OPTIONS)
+            self.row = (self.row + (step > 0) - (step < 0)) % len(self.items)
         elif tab == 3 and (side or k == "enter"):
             self.change(self.row, side or 1)
         elif tab == 4 and step:
             self.scroll -= step * 2
         elif k in ("wheelup", "wheeldown"):
             self.key("up" if k == "wheelup" else "down") if tab in (3, 4) else None
-
-
-KEYS = {
-    "\x1b[A": "up",
-    "\x1b[B": "down",
-    "\x1b[C": "right",
-    "\x1b[D": "left",
-    "\x1bOA": "up",
-    "\x1bOB": "down",
-    "\x1bOC": "right",
-    "\x1bOD": "left",
-    "\x1b[5~": "pgup",
-    "\x1b[6~": "pgdn",
-    "\x1b[2~": "insert",
-    "\x1b[3~": "delete",
-    "\x1b[Z": "backtab",
-    "\x1b[I": "focus",
-    "\x1b[O": "blur",
-    "\x7f": "backspace",
-    " ": "space",
-    "\t": "tab",
-    "\r": "enter",
-    "\n": "enter",
-    "\x03": "ctrl-c",
-}
-TOKEN = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\[[0-?]*[ -/]*[@-~]|\x1bO.|\x1b|.", re.S)
-
-
-def keys(text, app, hits):
-    """Keys, and what lies under the mouse as if it were a key."""
-    for m in TOKEN.finditer(text):
-        if m.group(4):
-            b, x, y = int(m.group(1)), int(m.group(2)) - 1, int(m.group(3)) - 1
-            app.mouse = (x, y)
-            app.hover = next(
-                (k for hx, hy, w, h, k in reversed(hits) if hx <= x < hx + w and hy <= y < hy + h), None
-            )
-            if b in (64, 65):
-                yield "wheelup" if b == 64 else "wheeldown"
-            elif b == 0 and m.group(4) == "m":
-                yield "drop"
-            elif b == 32:
-                yield "drag"
-            elif b in (0, 2) and m.group(4) == "M":
-                if app.hover:
-                    yield app.hover.split("#")[0] if b == 0 else "right:" + app.hover
-                elif b == 0 and app.plane:
-                    X, Y, W, H = app.plane
-                    if X <= x < X + W and Y <= y < Y + H:
-                        yield "plane"
-        elif m.group() in KEYS:
-            yield KEYS[m.group()]
-        elif len(m.group()) == 1 and m.group() != "\x1b":
-            yield m.group()
-
-
-SCREENS = os.environ.get("FP_SCREENS", "/sys/class/drm/card*-*/dpms")
-
-
-def visible():
-    """Nothing is drawn while the window is in the tray or the screen is off (lid closed): that would only warm the
-    laptop."""
-    if read(VISIBLE)[:1] == "0":
-        return False
-    on = [read(p).strip() for p in glob.glob(SCREENS)]
-    return not on or "On" in on
-
-
-ON, OFF = (
-    "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[2J",
-    "\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?7h\x1b[?25h\x1b[?1049l",
-)
-
-
-def run():
-    d = Data()
-    app = App(d, "--quiet" not in sys.argv)
-    old = termios.tcgetattr(0)
-    size = lambda: tuple(os.get_terminal_size(1))
-    c = Canvas(*size())
-    front = seen = True
-    look = due = drawn = 0
-
-    def out(b):
-        b = memoryview(b.encode())
-        while b:
-            b = b[os.write(1, b) :]
-
-    signal.signal(signal.SIGHUP, lambda *a: sys.exit(0))
-    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
-    try:
-        tty.setcbreak(0)
-        out(ON)
-        d.start()
-        while not app.quit:
-            now = time.time()
-            if now > look:
-                seen = visible()
-                look = now + 0.4
-                d.want_tasks = d.want_tasks and seen
-            if now >= due:
-                if seen:
-                    if (c.w, c.h) != size():
-                        c = Canvas(*size())
-                        app.key_ = None
-                        app.cache.clear()
-                        out("\x1b[2J")
-                    try:
-                        app.draw(c, now)
-                    except Exception as e:
-                        c.clear()
-                        app.key_ = None
-                        c.center(
-                            c.h // 2 - 1,
-                            cut(f"Ошибка отображения: {type(e).__name__}: {e}", c.w - 4),
-                            BAD,
-                        )
-                        c.center(
-                            c.h // 2 + 1,
-                            cut("На управление кулером это не влияет. 1–5: другой раздел, Q: закрыть окно", c.w - 4),
-                            DIM,
-                        )
-                    buf = [f"\x1b[{y + 1};{x + 1}H{r}" for y, x, r in c.changes()]
-                    if buf:
-                        out("\x1b[?2026h" + "".join(buf) + "\x1b[?2026l")
-                moving = now - app.t0 < 1.4 or now - app.tab_at < 0.35
-                drawn = now
-                due = now + (
-                    0.5
-                    if not seen
-                    else 1 / 20 if (moving or app.drag) and app.lively else 1 / app.fps if front else 1 / min(5, app.fps)
-                )
-            if select.select([0], [], [], max(0, due - time.time()))[0]:
-                data = os.read(0, 8192)
-                if not data:
-                    break
-                for k in keys(data.decode("utf-8", "replace"), app, list(c.hits)):
-                    if k in ("focus", "blur"):
-                        front = k == "focus"
-                        app.hover = app.hover if front else None
-                        app.mouse = app.mouse if front else (-1, -1)
-                        app.drag = app.drag if front else None
-                    else:
-                        app.key(k)
-                due = min(due, max(time.time(), drawn + 0.04)) if seen else due
-    except (OSError, KeyboardInterrupt):
-        pass  # the terminal is gone: the window was closed
-    finally:
-        d.close()
-        try:
-            out(OFF)
-            termios.tcsetattr(0, termios.TCSADRAIN, old)
-        except (OSError, termios.error):
-            pass
-        os._exit(0)
 
 
 def pretended(now, seconds=43000, mode="quiet"):
@@ -1758,9 +1715,21 @@ def example(now, **k):
             t=now, temp=52.4, rpm=1500, target=1500, mode="quiet", before="auto", asks=[], soft=52.0, floor=0, since=now - 900,
             asleep=None, wakes=0, wake_error="", trouble=None, hot=False, load=12,
             cores=[[18, 2295], [9, 1396], [14, 1797], [6, 1396]], gpu=dict(load=4, temp=49, mhz=300), cap=0, settings=s,
+            machine=dict(vendor="HP", board="8332", portable=True),
         ),
         **k,
     )
+
+
+def watched(now, speeds=(1240, 890, 910, 870, 1530, 0, 640, 650, 2100, 1180), portable=False, **k):
+    """A computer whose fans can only be watched."""
+    places = ("nct6798", "cpu_fan"), ("nct6798", "cha_fan1"), ("nct6798", "cha_fan2"), ("nct6798", "cha_fan3"), ("amdgpu", ""), ("nct6798", "")
+    fans = []
+    for i, v in enumerate(speeds):
+        chip, label = ("thinkpad", "") if portable else places[i] if i < 6 else ("nct6798", "")
+        fans.append(dict(id=f"{chip}/x/{i + 1}", chip=chip, label=label, rpm=v, top=3300 if chip == "amdgpu" else None, empty=False))
+    who = dict(vendor="ASUS", product="PRIME", board="B550", portable=portable)
+    return example(now, mode="auto", target=None, steers=False, fans=fans, machine=who, rpm=speeds[0] if speeds else 0, **k)
 
 
 def offscreen(tab, w=135, h=38, live=None, t=None, d=None, **state):
@@ -1769,11 +1738,12 @@ def offscreen(tab, w=135, h=38, live=None, t=None, d=None, **state):
     d = d or pretended(t)
     d.live = live or example(t)
     d.on = d.known = True
+    d.steers = d.live.get("steers", True)
     a = App(d, False)
     a.tab = a.before = tab
     c = Canvas(w, h)
     for k, v in state.items():
-        setattr(a, k, v)
+        setattr(a.fans if k in ("choice", "chosen") else a, k, v)
     a.draw(c, t)
     return c
 
@@ -1807,10 +1777,19 @@ def self_test():
         for i in range(8):
             shot(1, w, h, example(now, cores=[[50, 3400]] * (i + 1), cap=i % 2 * 2300))
             shot(2, w, h, example(now, mode="curve", settings=dict(curve=[[30 + 9 * q, 700 * q] for q in range(max(2, i))])), point=i)
-            shot(3, w, h, row=i % len(OPTIONS))
+            shot(3, w, h, row=i)
             shot(4, w, h, scroll=i * 7)
             n += 4
         d.drive = None
+        for i in range(17):  # so many fans that can only be watched
+            L = watched(now, [150 * q for q in range(i)], i % 2, temp=None if i == 3 else 61.0)
+            choice = dict(id=("nct6798", "thinkpad")[i % 2] + "/x/1", at=i * 3, first=0, text="nf-a" * (i % 3 == 1), count=i)
+            for tab in (0, 1, 3, 4):
+                shot(tab, w, h, L, hover=f"fan{i // 2}", mouse=(i * 9, i * 3), row=i)
+            c = shot(0, w, h, L, choice=choice)
+            assert w < 84 or sum(a[3] >= LEAST for a in c.art) >= min(i, 6), (w, h, i)
+            n += 5
+    d.steers = True
     empty = Data()
     for known in (False, True):
         for tab in range(5):
@@ -1828,7 +1807,5 @@ if __name__ == "__main__":
     elif "--text" in sys.argv:
         a = sys.argv[sys.argv.index("--text") + 1 :]
         print("\n".join("".join(r).rstrip() for r in offscreen(int(a[0]) - 1, *map(int, a[1:3])).ch))
-    elif not sys.stdin.isatty():
-        sys.exit("Требуется терминал. Окно программы открывает команда fan-pilot-app")
     else:
-        run()
+        sys.exit("Окно программы открывает команда fan-pilot-app.")

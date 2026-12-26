@@ -4,7 +4,7 @@ python3 test_pilot.py [i/n]: a share of the tests, to run several at once."""
 import itertools, json, os, random, socket, sys, tempfile, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from sim import Fake, daily, fan, fp
+from sim import Fake, daily, desktop, fan, fp
 
 real = print
 fp.print = lambda *a, **k: None
@@ -452,11 +452,76 @@ def strangers():
             fp.Laptop()
             return False
         except SystemExit as e:
-            ok = "Roadrunner" in str(e) and "Команды кулеру не отправлены" in str(e)
+            ok = "Roadrunner" in str(e) and "команды кулеру не отправляются" in str(e)
         fp.dmi = lambda n: ""
         return ok and "модель неизвестна" in fp.stranger()
     finally:
         fp.dmi = old
+
+
+def everyone():
+    """all fans of a computer, whatever their drivers say"""
+    with tempfile.TemporaryDirectory() as d:
+        old = fp.HWMON
+        fp.HWMON = desktop(d, labels={1: "cpu_fan", 5: "pump"})["FP_HWMON"]
+        try:
+            f = fp.Fans()
+            a = f.look(0)
+            ok = [v["rpm"] for v in a] == [1240, 890, 910, 870, 0, 640, 650, 0, 2100, 1530] and [v["top"] for v in a] == [None] * 9 + [3300]
+            ok &= [v["empty"] for v in a] == [False] * 7 + [True] + [False] * 2  # a label means that there is something
+            ok &= len({v["id"] for v in a}) == 10 and fan.first(a)["label"] == "cpu_fan" and fan.first(a[1:])["rpm"] == 2100
+            put = lambda name, text: open(f"{fp.HWMON}/hwmon1/{name}", "w").write(text)
+            put("fan8_input", "700\n")
+            ok &= f.look(1)[7]["empty"] is False
+            put("fan8_input", "0\n")
+            put("fan1_input", "nonsense")
+            put("fan2_input", "-5")
+            os.remove(fp.HWMON + "/hwmon1/fan3_input")
+            a = f.look(2)
+            ok &= [v["rpm"] for v in a[:3]] == [None, 0, None] and a[7]["empty"] is False  # it has turned before
+            ok &= len(f.look(29)) == 10 and len(f.look(31)) == 9  # looked for again twice a minute
+            os.rename(fp.HWMON + "/hwmon1", fp.HWMON + "/hwmon7")
+            return ok and [v["id"] for v in f.look(62)][-1] == a[8]["id"] and f.look(63)[-1]["rpm"] == 2100 and not fp.Fans(("nct6798", "amdgpu")).look(0)
+        finally:
+            fp.HWMON = old
+
+
+def watching():
+    """on an unknown computer the fans are only watched"""
+    with tempfile.TemporaryDirectory() as d:
+        old = fp.HWMON, fp.DMI
+        there = desktop(d)
+        fp.HWMON, fp.DMI = there["FP_HWMON"], there["FP_DMI"]
+        try:
+            hw = fp.Computer()
+            with open(d + "/conf.json", "w") as f:
+                json.dump(dict(mode="max", rpm=3000), f)
+            p = fp.Pilot(hw, d + "/log", d + "/run", d + "/conf.json")
+            t = [time.time()]
+            hw.now = lambda: t[0]
+            for i in range(20):
+                t[0] += 1
+                p.tick()
+            s = json.load(open(d + "/run/state.json"))
+            ok = s["steers"] is False and s["mode"] == "auto" and s["target"] is None and s["temp"] == 61.5 and s["trouble"] is None and s["rpm"] == 2100
+            ok &= len(s["fans"]) == 10 and s["machine"] == dict(vendor="ACME", product="Roadrunner", board="1234", portable=False)
+            ok &= raises(p.change, dict(mode="max")) and raises(p.ask, "x", 3000, 10) and "Наблюдение" in p.brief()
+            with open(fp.HWMON + "/hwmon0/temp1_input", "w") as f:
+                f.write("99000")
+            for i in range(20):
+                t[0] += 1
+                p.tick()
+            ok &= json.load(open(d + "/run/state.json"))["hot"] is True
+            os.remove(fp.HWMON + "/hwmon0/temp1_input")  # no sensor at all
+            for i in range(20):
+                t[0] += 1
+                p.tick()
+            s = json.load(open(d + "/run/state.json"))
+            p.leave()
+            with open(d + "/conf.json") as f:
+                return ok and s["temp"] is None and s["trouble"] is None and json.load(f)["mode"] == "max"
+        finally:
+            fp.HWMON, fp.DMI = old
 
 
 def talks():
@@ -464,13 +529,14 @@ def talks():
     many = dict(mode="quiet", rpm=3000, temp=91.4, seconds=125, top=95, who="overdrive", text="x")
     ok = True
     for w in "start stop mode hot cooled ask asleep deaf still turns blind sees error new".split():
-        a, b = fan.words(dict(many, what=w))
-        ok &= bool(a) and "None" not in a + b and "{" not in b
+        for more in {}, dict(mode=None, steers=False, rpm=None if w == "hot" else 0):  # and of a computer that is only watched
+            a, b = fan.words(dict(many, what=w, **more))
+            ok &= bool(a) and "None" not in a + b and "{" not in b
     return ok and fan.num(5700) == "5\u202f700" and fan.lasted(61 * 100) == "1 ч 42 мин"
 
 
 TESTS = [scale, factory, presets, worst, at_once, gently, naps, deaf, lazy, nonsense, blind, asking, limits, anything, meddling,
-         saving, standing, heat, braking, records, talking, failing, strangers, talks]
+         saving, standing, heat, braking, records, talking, failing, strangers, everyone, watching, talks]
 i, n = map(int, next((a for a in sys.argv[1:] if "/" in a), "0/1").split("/"))
 only = [a for a in sys.argv[1:] if "/" not in a]
 bad = 0

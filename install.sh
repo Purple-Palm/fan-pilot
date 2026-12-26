@@ -19,13 +19,15 @@ put() { sudo install -Dm644 "$@"; }
 ((EUID)) || die "Запустите установщик от имени обычного пользователя, без sudo. Пароль будет запрошен при необходимости."
 command -v pacman >/dev/null || die "Поддерживается только Arch Linux."
 
-# ── is it a laptop whose fan commands are known? ──
+# ── a laptop whose fan commands are known? Everywhere else the fans are only watched ──
 command -v python3 >/dev/null || sudo pacman -S --needed --noconfirm python
-python3 -IB bin/fan-pilot check || exit 1
+python3 -IB bin/fan-pilot check || die "Проверка программы не пройдена, установка отменена."
+control=
+! python3 -IB bin/fan-pilot check control >/dev/null || control=1
 
 # ── packages ──
-packages=(python-pyqt6 qt6-svg konsole libnotify ttf-hack)
-if ! modinfo acpi_call &>/dev/null; then
+packages=(python-pyqt6 qt6-svg ttf-hack)
+if [[ $control ]] && ! modinfo acpi_call &>/dev/null; then
     case $(uname -r) in
     *-arch*) packages+=(acpi_call) ;;
     *-lts) packages+=(acpi_call-lts) ;;
@@ -40,11 +42,13 @@ fi
 python3 -B lib/ui.py --self-test 0/9 >/dev/null || die "Проверка программы не пройдена, установка отменена."
 
 # ── kernel modules: ec_sys reads the controller and wakes it, acpi_call talks to the firmware ──
-put share/modules.conf /etc/modules-load.d/fan-pilot.conf
-put share/modprobe.conf /etc/modprobe.d/fan-pilot.conf
-sudo modprobe -a ec_sys acpi_call ||
-    die "Не удалось загрузить модули ядра ec_sys и acpi_call. Если ядро недавно обновлялось, перезагрузите компьютер и повторите установку."
-if [[ $(cat $SWITCH 2>/dev/null) == N ]]; then
+if [[ $control ]]; then
+    put share/modules.conf /etc/modules-load.d/fan-pilot.conf
+    put share/modprobe.conf /etc/modprobe.d/fan-pilot.conf
+    sudo modprobe -a ec_sys acpi_call ||
+        die "Не удалось загрузить модули ядра ec_sys и acpi_call. Если ядро недавно обновлялось, перезагрузите компьютер и повторите установку."
+fi
+if [[ $control && $(cat $SWITCH 2>/dev/null) == N ]]; then
     # ec_sys is loaded without the right to write, so it has to be loaded again. Battery Workout reads through it: step
     # in right after one of its readings.
     state=/run/battery-workout/state.json
@@ -62,18 +66,18 @@ fi
 
 # ── the program ──
 sudo install -Dm755 -t /usr/local/bin bin/fan-pilot bin/fan-pilot-app
-put -t $LIB lib/fan.py lib/draw.py lib/ui.py lib/tray.py
+put -t $LIB lib/{fan,draw,window,charts,models,rotor,fans,ui,tray}.py
 sudo install -Dm755 -t $LIB uninstall.sh
 put -t /etc/systemd/system share/systemd/fan-pilot.service
 sudo systemctl daemon-reload
 sudo systemctl enable -q fan-pilot
 sudo systemctl restart fan-pilot || die "Не удалось запустить службу. Подробности: journalctl -u fan-pilot"
 
-# ── the window: menu entry, icon, colours, title ──
+# ── the menu entry and the icon; the window of earlier versions was one of Konsole and needed files of its own ──
 put -t $SHARE/applications share/fan-pilot.desktop
-put -t $SHARE/konsole share/konsole/FanPilot.profile share/konsole/FanPilot.colorscheme
-put -t $SHARE/color-schemes share/color-schemes/FanPilot.colors
-put share/locale/konsole.mo $SHARE/locale/en@fanpilot/LC_MESSAGES/konsole.mo
+sudo rm -f $SHARE/konsole/FanPilot.{profile,colorscheme} $SHARE/color-schemes/FanPilot.colors $SHARE/locale/en@fanpilot/LC_MESSAGES/konsole.mo
+(cd $SHARE && sudo rmdir -p --ignore-fail-on-non-empty konsole color-schemes locale/en@fanpilot/LC_MESSAGES 2>/dev/null) || true
+rm -rf ~/.cache/fan-pilot
 put -t $ICONS/scalable/apps share/fanpilot.svg
 picture=$(mktemp -d)
 QT_QPA_PLATFORM=offscreen python3 -B lib/tray.py --icon share/fanpilot.svg "$picture/fanpilot.png"

@@ -107,22 +107,34 @@ files >"$t/f0"
 gone >"$t/g0"
 folders >"$t/d0"
 
+# ── a computer whose fans can only be watched ──
 echo 1234 >"$t/board"
-say "refuses another laptop" refuses "HP\|ноутбук" user /tmp/project/install.sh
+: >"$r/run/calls"
+say "installs on an unknown computer" quiet user /tmp/project/install.sh
+say "… and says what it can do there" grep -q "Доступно только наблюдение" "$t/out"
+say "… without the modules that command the other laptop" no grep -q "acpi_call\|ec_sys" "$r/run/calls"
+say "… and without their files" test ! -e "$r/etc/modules-load.d/fan-pilot.conf" -a ! -e "$r/etc/modprobe.d/fan-pilot.conf"
+say "… and removes itself again" quiet user /usr/local/lib/fan-pilot/uninstall.sh --purge
 files >"$t/f1"
-say "… and has changed nothing" same f0 f1
+say "… without a trace" same f0 f1
+say "… and without a command to the fan" test ! -s "$r/proc/acpi/call"
 echo 8332 >"$t/board"
 
+# ── the known laptop, with the files an earlier version has left there ──
+old=(konsole/FanPilot.profile konsole/FanPilot.colorscheme color-schemes/FanPilot.colors locale/en@fanpilot/LC_MESSAGES/konsole.mo)
+for f in "${old[@]}"; do install -Dm644 /dev/null "$r/usr/local/share/$f"; done
 say "installs" quiet user /tmp/project/install.sh
 files >"$t/f2"
 comm -13 "$t/f0" "$t/f2" | sed 's/^/     /'
+say "the files of an earlier version are gone" no grep "konsole\|color-schemes\|en@fanpilot" "$t/f2"
 say "has taken nothing away" no grep . <(comm -23 "$t/f0" "$t/f2"; comm -13 "$t/g0" <(gone))
 say "the service is on" test -L "$r/etc/systemd/system/multi-user.target.wants/fan-pilot.service"
 say "the unit file is sound" quiet chroot "$r" systemd-analyze verify --man=no fan-pilot.service
 say "the controller's module has been loaded again" grep -q "^modprobe ec_sys$" "$r/run/calls"
 say "the installed copy is the one from the project" test -z "$(for f in bin/fan-pilot bin/fan-pilot-app; do
-    cmp "$r/tmp/project/$f" "$r/usr/local/$f" 2>&1; done; for f in fan draw ui tray; do
-    cmp "$r/tmp/project/lib/$f.py" "$r/usr/local/lib/fan-pilot/$f.py" 2>&1; done)"
+    cmp "$r/tmp/project/$f" "$r/usr/local/$f" 2>&1; done; for f in "$r"/tmp/project/lib/*.py; do
+    cmp "$f" "$r/usr/local/lib/fan-pilot/${f##*/}" 2>&1; done)"
+say "the installed window draws all its screens" quiet user python3 -B /usr/local/lib/fan-pilot/ui.py --self-test 0/9
 say "the installed command finds its other half" quiet user fan-pilot check
 say "installs over itself" quiet user /tmp/project/install.sh
 files >"$t/f3"
@@ -131,9 +143,8 @@ say "… and adds nothing" same f2 f3
 # ── some use, then away with it ──
 mkdir -p "$r/var/log/fan-pilot" "$r/run/fan-pilot"
 echo '{}' | tee "$r/etc/fan-pilot.json" "$r/var/log/fan-pilot/log.jsonl" "$r/run/fan-pilot/state.json" >/dev/null
-user sh -c 'mkdir -p .config/autostart .local/state .cache/fan-pilot/konsole
-    touch .config/autostart/fan-pilot.desktop .config/fan-pilot.json .local/state/fan-pilot.json \
-        .cache/fan-pilot/konsole/konsolerc $XDG_RUNTIME_DIR/fan-pilot-visible'
+user sh -c 'mkdir -p .config/autostart .local/state
+    touch .config/autostart/fan-pilot.desktop .config/fan-pilot.json .local/state/fan-pilot.json $XDG_RUNTIME_DIR/fan-pilot-visible'
 files >"$t/f4"
 rm "$r/proc/acpi/call"
 mkdir "$r/proc/acpi/call"
