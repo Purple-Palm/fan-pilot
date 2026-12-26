@@ -32,18 +32,15 @@ cp -r "$project" "$r/tmp/project"
 chown -R "$FP_USER": "$r/tmp/project"
 
 # ── the laptop: files with the same names ──
-mount -t tmpfs tmpfs "$r/proc/acpi"
-mount -t tmpfs tmpfs "$r/sys/kernel/debug"
-mkdir -p "$r/sys/kernel/debug/ec/ec0"
+for v in proc/acpi sys/kernel/debug sys/module sys/class; do mount -t tmpfs tmpfs "$r/$v"; done
+mkdir -p "$r"/sys/{kernel/debug/ec/ec0,module/ec_sys/parameters,class/dmi/id}
 touch "$r/proc/acpi/call"
 head -c 256 /dev/zero >"$r/sys/kernel/debug/ec/ec0/io"
-echo HP >"$t/vendor"
-echo 8332 >"$t/board"
-mount --bind "$t/vendor" "$r/sys/class/dmi/id/sys_vendor"
-mount --bind "$t/board" "$r/sys/class/dmi/id/board_name"
-echo N >"$t/switch"
-[[ ! -e $r/sys/module/ec_sys/parameters/write_support ]] ||
-    mount --bind "$t/switch" "$r/sys/module/ec_sys/parameters/write_support"
+echo N >"$r/sys/module/ec_sys/parameters/write_support"
+echo HP >"$r/sys/class/dmi/id/sys_vendor"
+echo 10 >"$r/sys/class/dmi/id/chassis_type"
+board=$r/sys/class/dmi/id/board_name
+echo 8332 >"$board"
 
 # ── commands that would reach outside are written down; sudo asks for a password, as it does on most machines ──
 mv "$r/usr/bin/systemctl" "$r/usr/bin/systemctl.real"
@@ -56,9 +53,10 @@ SH
 for v in modprobe rmmod; do
     rm "$r/usr/bin/$v"
     printf '#!/bin/sh\necho "%s $*" >>/run/calls\n' $v >"$r/usr/bin/$v"
-    chmod 755 "$r/usr/bin/$v"
 done
-chmod 755 "$r/usr/bin/systemctl"
+rm "$r/usr/bin/modinfo" # there is a module for every kernel: nothing has to be fetched
+printf '#!/bin/sh\n' >"$r/usr/bin/modinfo"
+chmod 755 "$r"/usr/bin/{systemctl,modprobe,rmmod,modinfo}
 rm -f "$r"/etc/sudoers.d/*
 echo "$FP_USER ALL=(ALL) ALL" >"$r/etc/sudoers.d/test"
 mkdir "$r/tmp/bin"
@@ -108,7 +106,7 @@ gone >"$t/g0"
 folders >"$t/d0"
 
 # ── a computer whose fans can only be watched ──
-echo 1234 >"$t/board"
+echo 1234 >"$board"
 : >"$r/run/calls"
 say "installs on an unknown computer" quiet user /tmp/project/install.sh
 say "… and says what it can do there" grep -q "Доступно только наблюдение" "$t/out"
@@ -118,7 +116,7 @@ say "… and removes itself again" quiet user /usr/local/lib/fan-pilot/uninstall
 files >"$t/f1"
 say "… without a trace" same f0 f1
 say "… and without a command to the fan" test ! -s "$r/proc/acpi/call"
-echo 8332 >"$t/board"
+echo 8332 >"$board"
 
 # ── the known laptop, with the files an earlier version has left there ──
 old=(konsole/FanPilot.profile konsole/FanPilot.colorscheme color-schemes/FanPilot.colors locale/en@fanpilot/LC_MESSAGES/konsole.mo)

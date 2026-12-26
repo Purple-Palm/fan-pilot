@@ -1,0 +1,51 @@
+# Every push is tested in a clean Arch Linux container. When a push to main passes, the tag "stable" moves to it: that is the
+# version the hub puts on the laptops, so one that fails its tests never reaches them.
+name: test
+
+on:
+  push:
+    branches: [main, dev]
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --privileged # the installer is tested in a copy of the system, which takes mounts
+    timeout-minutes: 15
+    steps:
+      - name: Packages
+        run: pacman -Syu --noconfirm --needed git sudo diffutils python python-pyqt6 qt6-svg ttf-hack kwin plasma-integration shellcheck
+      - uses: actions/checkout@v7
+      - name: Shell scripts
+        run: shellcheck --severity=warning install.sh uninstall.sh bin/fan-pilot-app tests/test_install.sh
+      - name: Tests
+        run: |
+          useradd -m tester
+          echo 'tester ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/tester
+          chown -R tester: .
+          su tester -c 'python3 tests/run.py install'
+
+  stable:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Move the tag to the tested commit
+        run: |
+          git fetch -q --force --tags origin
+          if git merge-base --is-ancestor "$GITHUB_SHA" refs/tags/stable 2>/dev/null; then
+            echo "stable already has this commit"
+          else
+            git push --force origin "$GITHUB_SHA:refs/tags/stable"
+          fi

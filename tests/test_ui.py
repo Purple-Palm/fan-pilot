@@ -461,8 +461,7 @@ try:
         n = s.frames
         with open(d + "/screen1", "w") as f:
             f.write("On\n")
-        s.look(1)
-        check("nothing is drawn while the screen is off", n == 0 and s.frames > 0, n)
+        check("nothing is drawn while the screen is off", n == 0 and soon(lambda: s.frames), n)
         q.send_signal(signal.SIGTERM)
         q.wait(5)
         t = s.look(8, "○ Служба не запущена")
