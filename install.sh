@@ -96,7 +96,11 @@ if running; then
         running || break
         sleep .2
     done
-    systemd-run --user --quiet --collect fan-pilot-app $window
+    screen=() # not every desktop tells systemd which one it is
+    for name in DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP; do
+        [[ -z ${!name-} ]] || screen+=("--setenv=$name")
+    done
+    systemd-run --user --quiet --collect "${screen[@]}" fan-pilot-app $window
 fi
 
 for _ in {1..20}; do
