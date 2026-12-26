@@ -195,6 +195,8 @@ def main():
     if "--icon" in sys.argv:
         draw_icon(*sys.argv[-2:])
         return
+    if not window.screen():
+        sys.exit("Окно открывается только в графическом сеансе. Команды для терминала: fan-pilot help")
     app = QApplication(sys.argv)
 
     def settle(prefs):

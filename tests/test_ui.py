@@ -327,10 +327,14 @@ try:
                 c = s.w.canvas
                 busy += [(tab, size)] * ((c.w, c.h) != size or not s.whole() or any(v != " " for v in c.ch[0][-12:]))
         check("every screen in every size, with room for the buttons of the window", not busy, busy)
-        s.w.setMinimumSize(0, 0)
-        s.size(60, 20)
-        t = s.look(0.5)
-        check("a small window says so", "Увеличьте размер окна" in t)
+        s.send("1")
+        s.w.width, s.w.height = (lambda: 683), (lambda: 740)  # a desktop with tiles makes windows as small as it likes
+        s.w.fit()
+        t, c = s.look(0.5), s.w.canvas
+        check("in a narrow tile the letters get smaller", c.w >= 84 and "РЕЖИМ РАБОТЫ" in t and s.whole(), (c.w, c.h))
+        s.w.width, s.w.height = (lambda: 200), (lambda: 150)
+        s.w.fit()
+        check("a tiny window says so", "Увеличьте размер окна" in s.look(0.5))
     elif part == ["4"]:
         t = s.look(5, "Видеокарта")
         t = s.look(0.6)
