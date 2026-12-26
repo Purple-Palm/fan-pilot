@@ -148,6 +148,15 @@ def bins(pts, x0, x1, n):
     return out
 
 
+def spark(c, x, y, w, vals, col):
+    """A tiny line without axes, one row high."""
+    if len(vals) > 1:
+        lo, hi = min(vals), max(vals)
+        pad = max((hi - lo) * 0.1, abs(hi) * 0.002, 1e-6)
+        pts = bins(list(enumerate(vals)), 0, len(vals), w * 2)
+        plot(c, x, y, w, 1, [(pts, col)], lo - pad, hi + pad, 0, len(vals) - 1)
+
+
 def under(c, x, y, w, h, pts, col, lo, hi, x0, x1, k=0.30):
     """A soft glow below a line: the closer to the line, the brighter. Free cells show two shades, one above the other."""
     if len(pts) < 2:

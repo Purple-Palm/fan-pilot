@@ -94,23 +94,30 @@ class Fans:
             s[0] = (s[0] + s[1] / 60 / SLOWER * dt) % 1
         return s[:2]
 
-    def paint(self, c, x, y, h, f, ramp=ARCH, mark=None, fps=25, size=1):
+    def pace(self, name, radius, speed, most):
+        """Pictures a second for a fan that turns: more than there are positions of its blades would show nothing new."""
+        moves = speed / 60 / SLOWER * models.model(name)[2] * models.steps(name, radius)
+        return min(most, max(5, round(moves))) if self.app.lively and speed > 30 else 0
+
+    def paint(self, c, x, y, h, f, ramp=ARCH, mark=None, fps=25, size=1, k=None):
         """A fan with its dial, h rows high and twice as many columns wide. mark: a speed to show in white; size: how big it is
-        compared with the others."""
+        compared with the others; k: how fine its pixels are, all fans on a screen have the same."""
         L = self.app.d.live or {}
         temp = (L.get("gpu") or {}).get("temp") if f["chip"] in GRAPHICS else L.get("temp")
         col = heat(temp) if temp is not None and self.app.d.on and f["rpm"] else MUTED
         name, top = self.model(f)[0], self.top(f)
+        k = k or models.fine(name, h, True, size)
 
-        def draw(q, w, h, now):
+        def draw(q, wide, high, now):
             import rotor  # needs Qt, which the tests of the screens do without
 
             turn, speed = self.turn(f, now)
-            rotor.fan(q, w, h, name, turn, col, speed / top, mark and mark / top, ramp, size)
+            rotor.fan(q, wide, high, name, turn, col, h, k, speed / top, mark and mark / top, ramp, size)
 
         solid(c, x, y, 2 * h, h)
-        moves = self.app.lively and (f["rpm"] or self.turning.get(f["id"], (0, 0))[1] > 30)
-        c.paint(x, y, 2 * h, h, draw, (name, col, f["rpm"], top, mark, ramp, size, self.app.d.on), fps if moves else 0)
+        speed = max(f["rpm"] or 0, self.turning.get(f["id"], (0, 0))[1])
+        fps = self.pace(name, models.sizes(h, k, True, size)[2], speed, fps)
+        c.paint(x, y, 2 * h, h, draw, (name, col, f["rpm"], top, mark, ramp, size, k, self.app.d.on), fps)
 
     def grid(self, c, x, y, w, h):
         """All fans, as big as they can be, with their names, speeds and models."""
@@ -131,28 +138,30 @@ class Fans:
         rows = -(-len(page) // cols)
         gap = min(3, max(1, (h - rows * (k + WORDS)) // (rows + 1)))
         top = y + max(0, (h - rows * (k + WORDS) - (rows - 1) * gap) // 2)
-        sizes = [models.model(self.model(f)[0])[1] for f in fans]
+        kinds = [self.model(f)[0] for f in fans]
+        sizes = [models.model(m)[1] for m in kinds]
+        sizes = [(s or max(sizes)) / (max(sizes) or 1) or 1 for s in sizes]  # a smaller fan is smaller here too
+        fine = max(models.fine(m, k, True, s) for m, s in zip(kinds, sizes))
         fps = 20 if n < 3 else 15 if n < 7 else 10
         for i, (f, name) in enumerate(zip(page, called)):
             side = min(cols, len(page) - i // cols * cols)  # the last row may be a shorter one
             wide = min(w // side, max(w // cols, 46))
             left = x + (w - wide * side) // 2 + i % cols * wide
-            size = (sizes[first + i] or max(sizes)) / (max(sizes) or 1) or 1  # a smaller fan is smaller here too
-            self.tile(c, left, top + i // cols * (k + WORDS + gap), wide, k, f, first + i, name, fps, size)
+            self.tile(c, left, top + i // cols * (k + WORDS + gap), wide, k, f, first + i, name, fps, sizes[first + i], fine)
         if shown < n:
             c.right(x + w, y + h, f"вентиляторы {first + 1}–{first + len(page)} из {n}", DIM)
 
-    def tile(self, c, x, y, w, h, f, n, name, fps, size):
+    def tile(self, c, x, y, w, h, f, n, name, fps, size, fine):
         on = n == self.chosen and len(self.all) > 1
         hot = self.app.hover == f"fan{n}"
-        self.paint(c, x + (w - 2 * h) // 2, y, h, f, fps=fps, size=size)
+        self.paint(c, x + (w - 2 * h) // 2, y, h, f, fps=fps, size=size, k=fine)
         c.hit(x, y, w, f"fan{n}", h + WORDS)
         y += h
-        if on:
-            m = min(w - 2, max(len(name) + 8, 2 * h))
-            for i in range(m):
-                c.put(x + (w - m) // 2 + i, y, " ", bg=lerp(BG, shade(ARCH(i / m * 0.5), 0.45), min(1, (i + 1) / 6, (m - i) / 6)))
-        c.center(y, cut(name, w - 2), WHITE if on or hot else TEXT, x, w, bold=True)
+        name = cut(name, w - 4)
+        if on:  # as the chosen mode of a fan that can be steered
+            c.badge(x + (w - len(name)) // 2 - 1, y, name, BG, ARCH.bright)
+        else:
+            c.center(y, name, WHITE if hot else TEXT, x, w, bold=True)
         speed = "нет данных" if f["rpm"] is None else f"{num(f['rpm'])} об/мин" if f["rpm"] else "остановлен"
         c.center(y + 1, speed, (WHITE if on or hot else TEXT) if f["rpm"] else DIM, x, w)
         c.center(y + 2, cut(self.about(f), w - 2), TEXT if hot else DIM if self.model(f)[1] else MUTED, x, w)
@@ -222,10 +231,10 @@ class Fans:
         for i, (key, name, note) in enumerate(rows[o["first"] : o["first"] + room], o["first"]):
             r = y + 4 + i - o["first"]
             on, hot = i == o["at"], self.app.hover == f"line{i}"
-            if on:
+            if on:  # as in the settings
                 for q in range(left):
-                    c.put(x + 2 + q, r, " ", bg=lerp(POPUP, shade(ARCH(q / left * 0.5), 0.45), min(1, (left - q) / 10)))
-                c.put(x + 2, r, "▌", ARCH(0))
+                    c.put(x + 2 + q, r, " ", bg=lerp(POPUP, ARCH(q / 130 + 0.02), 0.26))
+                c.put(x + 2, r, "▌", PINK)
             c.put(x + 4, r, cut(name, left - 10), WHITE if on or hot else TEXT, bold=on)
             c.hit(x + 2, r, left, f"line{i}")
             end = x + 1 + left
@@ -268,13 +277,15 @@ class Fans:
         col = heat((self.app.d.live or {}).get("temp") or 40)
         spin = dict(id="sample", rpm=f["rpm"] or 1200)
 
-        def draw(q, w, h, now):
+        fine = models.fine(name, k, False)
+
+        def draw(q, wide, high, now):
             import rotor
 
-            q.fillRect(0, 0, w, h, rotor.color(POPUP))
-            rotor.fan(q, w, h, name, self.turn(spin, now)[0], col)
+            q.fillRect(0, 0, wide, high, rotor.QColor(*POPUP))
+            rotor.fan(q, wide, high, name, self.turn(spin, now)[0], col, k, fine)
 
-        c.paint(left, top, 2 * k, k, draw, (name, col), 25 if self.app.lively else 0)
+        c.paint(left, top, 2 * k, k, draw, (name, col), self.pace(name, models.sizes(k, fine, False)[2], spin["rpm"], 25))
         for i, l in enumerate(text):
             c.center(top + k + 1 + i, l, DIM if unknown else WHITE, x, w, bold=not unknown)
         if not unknown:

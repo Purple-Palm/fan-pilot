@@ -121,6 +121,11 @@ class Screen:
             if x >= 0:
                 return x, y
 
+    def lit(self, mode):
+        """Is the button of a mode filled with its colour?"""
+        x, y = self.find(ui.MODES[mode])
+        return self.w.canvas.bg[y][x] == ui.LOOK[mode].main
+
     def send(self, *keys):
         """Keys of Qt, or letters."""
         for k in keys:
@@ -195,31 +200,33 @@ try:
             all(v in t for v in ("об/мин", "°C", "Автоматический", "Тихий", "Усиленный", "Максимальный", "Ручной", "По кривой", "управление: прошивка", "Процессор", "Нагрузка")),
             t,
         )
-        s.send(K.Key_Down)
-        check("↓ chooses the next mode", soon(lambda: state()["mode"] == "quiet"))
+        s.send(K.Key_Right)
+        check("→ chooses the next mode", soon(lambda: state()["mode"] == "quiet"))
         t = s.look(1.5)
-        check("… and the window says so", "управление: Fan Pilot" in t and "▸ Тихий" in t and "Температура в норме" in t, t)
+        check("… and the window says so", "управление: Fan Pilot" in t and s.lit("quiet") and "минимальный шум" in t and "Температура в норме" in t, t)
         s.send(" ")
         check("space: everything it has, at once", soon(lambda: state()["target"] == 5700, 1.5))
         t = s.look(1)
-        check("… with a way back", "Вернуть прежний режим" in t and "▸ Максимальный" in t, t)
+        check("… with a way back", "Вернуть прежний режим" in t and s.lit("max") and not s.lit("quiet"), t)
         s.send(" ")
         check("space again: the mode from before", soon(lambda: state()["mode"] == "quiet"))
         x, y = s.find("Усиленный")
+        s.mouse(E.MouseMove, x + 1, y)
+        t = s.look(1, "низкая температура")
+        check("the mouse on a mode explains it", "низкая температура" in t and state()["mode"] == "quiet", t)
         s.click(x + 1, y)
         check("a click on a mode", soon(lambda: state()["mode"] == "cool"))
         s.look(0.6)
-        x, _ = s.find("РЕЖИМ РАБОТЫ")
-        _, y = s.find("5\u202f700")  # the end of the scale, one row below the slider
-        s.drag((x + 24, y - 1), (x + 42, y - 1))
+        x, y, _ = s.app.track
+        s.drag((x + 24, y), (x + 42, y))
         check("dragging the slider takes over by hand", soon(lambda: state()["mode"] == "manual" and 2000 <= state()["target"] <= 3500), state())
         s.look(0.6)
         v = state()["target"]
-        s.send(K.Key_Right)
-        check("→ a little faster", soon(lambda: v < state()["target"] <= v + 200), state().get("target"))
-        s.send(K.Key_Left, K.Key_Left)
-        check("← slower again", soon(lambda: state()["target"] < v))
-        s.click(x + 1, y - 1)
+        s.send(K.Key_Up)
+        check("↑ a little faster", soon(lambda: v < state()["target"] <= v + 200), state().get("target"))
+        s.send(K.Key_Down, K.Key_Down)
+        check("↓ slower again", soon(lambda: state()["target"] < v))
+        s.click(x + 1, y)
         check("the left end stops the fan", soon(lambda: state()["target"] == 0 and state()["rpm"] == 0, 6), state())
         hw(temp=82, load=100)
         t = s.look(9, "Защита от перегрева")

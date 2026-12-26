@@ -49,6 +49,7 @@ RINGS = {"arctic-p12-max", "arctic-p12-pro"}
 # maker and board of a laptop, as DMI names them: the models of its fans in the order in which the kernel counts them
 LAPTOPS = {("HP", "8332"): ("hp-925012-001",)}
 AXIAL, RADIAL = (2, 13), (17, 99)  # how many blades a fan without a model may have
+READ = 4.5  # pixels from one blade to the next, below that nobody can tell them apart
 
 
 def plain(n):
@@ -93,21 +94,29 @@ def smooth(v, u):
     return a + t * (left + t * (3 * (b - a) - 2 * left - right + t * (left + right - 2 * (b - a))))
 
 
-def outline(name, fine=10):
-    """One blade as points around the middle; the tip lies on the circle with the radius 1, the first blade points upwards."""
-    _, _, _, hub, lead, trail = model(name)
-    out = []
-    for edge, way in ((lead, 1), (trail, -1)):
-        for k in range(fine + 1)[::way]:
-            u = k / fine
-            r, a = hub + (1 - hub) * u, math.radians(smooth(edge, u))
-            out.append((r * math.sin(a), -r * math.cos(a)))
-        if way == 1:  # along the tip, not straight across
-            n = max(6, round((trail[4] - lead[4]) / 4))
-            for k in range(1, n):
-                a = math.radians(lead[4] + (trail[4] - lead[4]) * k / n)
-                out.append((math.sin(a), -math.cos(a)))
-    return out
+def sizes(rows, k=1, dial=True, size=1):
+    """A fan `rows` high out of pixels, k of them to a column: the side of the picture, the thickness of the dial, the radius of the
+    blades; size: how much of the room inside of the dial they take."""
+    side = 2 * rows * k
+    thick = k * (2 if rows >= 15 else 1) if dial else 0
+    return side, thick, (side / 2 - thick - (0.6 * thick + 0.6 * k if dial else 0.1)) * size
+
+
+def core(name, radius):
+    """The hub in pixels. Near the middle very thin blades would run together, so then it is a little larger than the real one."""
+    return max(model(name)[3] * radius, min(0.8 * radius, 2.4 * model(name)[2] / math.tau))
+
+
+def steps(name, radius):
+    """In how many positions the blades are painted on the way from one to the next: each time the tips move by about a pixel."""
+    return max(4, min(24, round(math.tau * radius / model(name)[2])))
+
+
+def fine(name, rows, dial=True, size=1):
+    """How many pixels a column has to be divided into, so that the blades can be told apart: 1 is a pixel as large as those of the
+    big digits, one column wide and half a row high."""
+    _, _, n, hub, *_ = model(name)
+    return next((k for k in (1, 2) if math.tau * sizes(rows, k, dial, size)[2] * (1 + hub) / 2 / n >= READ), 3)
 
 
 def own(machine):
