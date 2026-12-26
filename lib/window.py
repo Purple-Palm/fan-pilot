@@ -769,7 +769,7 @@ class Desk(QObject):
     def toggle(self):
         w = self.window
         if w and w.isVisible() and not w.isMinimized() and w.isActiveWindow():
-            w.press("hide")
+            w.hide()  # the icon has just been clicked, so there is a tray
         else:
             self.show()
 
